@@ -272,6 +272,20 @@ static void reminder_checks(void)
     CHECK(decoded==2 && !stop_flag && state==WS_STATE_CONNECTED);
     CHECK(!events[EV_WS_RESPONSE_DONE] && !events[EV_WS_SERVER_ERROR]);
 }
+static void session_close_checks(void)
+{
+    reset();
+    control("{\"type\":\"session.closed\",\"reason\":\"user_hangup\"}");
+    CHECK(events[EV_WS_SESSION_CLOSED]==1);
+    control("{\"type\":\"session.closed\",\"reason\":42}");
+    CHECK(events[EV_WS_SESSION_CLOSED]==2 && !events[EV_WS_SERVER_ERROR]);
+    CHECK(!events[EV_WS_DISCONNECTED] && !events[EV_WS_SERVER_ERROR]);
+    CHECK(state==WS_STATE_CONNECTED && !stop_flag);
+
+    esp_websocket_event_data_t event={0};
+    on_ws(NULL,NULL,WEBSOCKET_EVENT_CLOSED,&event);
+    CHECK(events[EV_WS_DISCONNECTED]==1 && state==WS_STATE_DISCONNECTED);
+}
 static void framing_checks(void)
 {
     reset(); state=WS_STATE_AUTHING;
@@ -307,6 +321,6 @@ static void framing_checks(void)
 int main(void)
 {
     continuous_checks(); session_checks(); speech_checks(); speech_fast_path_checks();
-    reminder_checks(); framing_checks(); reset();
+    reminder_checks(); session_close_checks(); framing_checks(); reset();
     printf("PASS: %u production WS continuous-duplex checks\n",checks); return 0;
 }

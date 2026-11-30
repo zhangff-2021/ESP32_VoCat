@@ -173,6 +173,12 @@ static void builder_checks(void)
     CHECK(proto_parse_json("{\"type\":\"__preconnect_ready__\", \"expires_in\":600}", &msg) == PROTO_OK);
     CHECK(msg.evt == PROTO_EVT_PRECONNECT_READY);
     CHECK(msg.preconnect_expires_in == 600);
+    CHECK(proto_parse_json("{\"type\":\"session.closed\",\"reason\":\"user_hangup\"}", &msg) == PROTO_OK);
+    CHECK(msg.evt == PROTO_EVT_SESSION_CLOSED && !strcmp(msg.session_close_reason, "user_hangup"));
+    CHECK(proto_parse_json("{\"type\":\"session.closed\"}", &msg) == PROTO_OK);
+    CHECK(msg.evt == PROTO_EVT_SESSION_CLOSED && msg.session_close_reason[0] == 0);
+    CHECK(proto_parse_json("{\"type\":\"session.closed\",\"reason\":42}", &msg) == PROTO_OK);
+    CHECK(msg.evt == PROTO_EVT_SESSION_CLOSED && msg.session_close_reason[0] == 0);
     CHECK(!proto_build_auth_frame(NULL, sizeof(buffer), "test"));
     char reminder_buffer[PROTO_REMINDER_AUTH_FRAME_SIZE];
     const char *task_ids[] = { "42", "43" };

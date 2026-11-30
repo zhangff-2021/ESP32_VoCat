@@ -13,7 +13,7 @@
  *
  *   Server -> Client JSON events:
  *     __proxy_connected__, input_audio_buffer.speech_started,
- *     input_audio_buffer.speech_stopped, response.audio.done, error.
+ *     input_audio_buffer.speech_stopped, response.audio.done, session.closed, error.
  *   Speech start/stop supplies the idle timer's user-speaking state. Speech
  *   and response notifications never gate the continuous binary audio stream.
  *
@@ -57,6 +57,7 @@ typedef enum {
     PROTO_EVT_RESPONSE_CREATED     = 7,
     PROTO_EVT_RESPONSE_TOOL        = 8,
     PROTO_EVT_RESPONSE_MESSAGE     = 9,
+    PROTO_EVT_SESSION_CLOSED       = 11, /* session.closed */
 } proto_event_t;
 
 /* ---- Parsed message (owns its strings; no JSON/cJSON lifetime dependency) -- */
@@ -64,6 +65,8 @@ typedef struct {
     proto_event_t  evt;             /* mapped event id                       */
     char           raw_type[80];
     int            raw_type_len;
+    char           session_close_reason[80]; /* session.closed.reason，仅用于日志诊断 */
+    int            session_close_reason_len;
     uint32_t       preconnect_expires_in; /* __preconnect_ready__.expires_in, seconds */
 
     /* error frame */

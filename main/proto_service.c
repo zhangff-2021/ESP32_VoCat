@@ -100,6 +100,13 @@ proto_result_t proto_parse_json(const char *json_str, proto_msg_t *msg)
      * 不为兼容不同模型强制 response ID、status 或输出数组的结构。 */
     if (strcmp(type, "__proxy_connected__") == 0) {
         msg->evt = PROTO_EVT_PROXY_CONNECTED;
+    } else if (strcmp(type, "session.closed") == 0) {
+        msg->evt = PROTO_EVT_SESSION_CLOSED;
+        const cJSON *reason = cJSON_GetObjectItemCaseSensitive(root, "reason");
+        if (cJSON_IsString(reason)) {
+            snprintf(msg->session_close_reason, sizeof(msg->session_close_reason), "%s", reason->valuestring);
+            msg->session_close_reason_len = (int)strlen(msg->session_close_reason);
+        }
     } else if (strcmp(type, "__preconnect_ready__") == 0) {
         msg->evt = PROTO_EVT_PRECONNECT_READY;
         const cJSON *expires = cJSON_GetObjectItemCaseSensitive(root, "expires_in");

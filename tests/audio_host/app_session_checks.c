@@ -20,6 +20,7 @@ static bool voice_auth_refresh_used, awaiting_voice_auth, waiting_for_credential
 static bool provisioning, voice_enabled, dispatch_allowed, output_speaking, audio_active;
 static int64_t clock_ms, retry_at_ms, auth_deadline_ms, resume_deadline_ms;
 static uint32_t session_started_ms, input_voice_ms, output_voice_ms;
+static int64_t standby_retry_at_ms;
 static ws_speech_status_t platform_speech;
 static device_mqtt_delivery_t batch, *reminder_task, *available;
 static bool last_handled;
@@ -78,8 +79,11 @@ esp_err_t app_state_start_listening(void)
 esp_err_t app_state_back_to_wait_wake(void)
 { if(idle_result!=ESP_OK) return idle_result;
   current_state=APP_STATE_WAIT_WAKE; afe_mode=WAKE_WORD_MODE_WAKE; return ESP_OK; }
+static void schedule_standby_preconnect_retry(const char *reason)
+{ (void)reason; standby_retry_at_ms=clock_ms+10000; }
 static void recover_session(const char *reason)
 { CHECK(reason!=NULL); ++recoveries; conversation_active=false; }
+#include "app_events.inc"
 #include "app_session.inc"
 
 static void reset(void)
@@ -94,7 +98,7 @@ static void reset(void)
     current_state=APP_STATE_WAIT_WAKE; wifi_state=WIFI_STATE_GOT_IP;
     ws_state=WS_STATE_DISCONNECTED;
     afe_mode=WAKE_WORD_MODE_WAKE; afe_result=upload_result=idle_result=ESP_OK;
-    clock_ms=1000; retry_at_ms=auth_deadline_ms=resume_deadline_ms=0;
+    clock_ms=1000; retry_at_ms=auth_deadline_ms=resume_deadline_ms=standby_retry_at_ms=0;
     session_started_ms=input_voice_ms=output_voice_ms=0;
     memset(&platform_speech,0,sizeof(platform_speech));
     memset(&upload,0,sizeof(upload));
@@ -206,8 +210,21 @@ static void touch_checks(void)
     reset(); provisioning=true; handle_talk_action("menu");
     CHECK(!session_requested && starts==0 && closes==0 && wakes==0);
 }
+static void ws_session_end_checks(void)
+{
+    reset(); session_requested=conversation_active=true; ws_state=WS_STATE_CONNECTED; upload.running=true;
+    handle_ws_session_end_event(EV_WS_SESSION_CLOSED);
+    CHECK(!session_requested && !conversation_active && stops==1 && closes==1);
+    CHECK(retry_at_ms==0 && recoveries==0); /* 平台正常结束不重连。 */
+    handle_ws_session_end_event(EV_WS_DISCONNECTED); /* 紧随的 CLOSE 不应重排重连。 */
+    CHECK(retry_at_ms==0 && recoveries==0 && closes==1);
+    reset(); session_requested=conversation_active=true; ws_state=WS_STATE_CONNECTED; upload.running=true;
+    handle_ws_session_end_event(EV_WS_DISCONNECTED);
+    CHECK(recoveries==1 && retry_at_ms==clock_ms+5000); /* 真网络断仍重连。 */
+}
+
 int main(void)
 {
-    silence_checks(); conversation_checks(); task_checks(); touch_checks();
+    silence_checks(); conversation_checks(); task_checks(); touch_checks(); ws_session_end_checks();
     printf("PASS: %u unified app session checks\n",checks); return 0;
 }

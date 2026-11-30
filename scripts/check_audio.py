@@ -19,7 +19,10 @@ def main():
     source = (root / "main/app_main.c").read_text(encoding="utf-8")
     (output / "app_session.inc").write_text("\n\n".join(extract(source, name) for name in
         ("release_reminder", "stop_session_audio", "end_conversation", "start_audio_session", "start_conversation",
-         "poll_conversation", "handle_talk_action", "poll_reminder")), encoding="utf-8")
+         "poll_conversation", "handle_talk_action", "poll_reminder", "handle_ws_session_end_event")), encoding="utf-8")
+    (output / "app_events.inc").write_text("\n\n".join(
+        f"#define {name} {value}" for name, value in (("EV_WS_SESSION_CLOSED", 46),)), encoding="utf-8")
+
     ws = (root / "main/ws_service.c").read_text(encoding="utf-8")
     end = ws.index("} rx_frame_t;") + len("} rx_frame_t;")
     start = ws.rindex("typedef struct {", 0, end)

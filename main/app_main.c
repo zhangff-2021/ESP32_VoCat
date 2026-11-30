@@ -723,7 +723,24 @@ static bool tagged_ws_event(event_type_t id)
     return id == EV_WS_CONNECTED || id == EV_WS_AUTH_OK || id == EV_WS_ERROR ||
            id == EV_WS_DISCONNECTED || id == EV_WS_SERVER_ERROR ||
            id == EV_WS_AUTH_FAILED || id == EV_WS_PRECONNECT_READY ||
+           id == EV_WS_SESSION_CLOSED ||
            id == EV_AUDIO_UPLOAD_FAILED;
+}
+
+static void handle_ws_session_end_event(event_type_t type)
+{
+    if (type == EV_WS_SESSION_CLOSED) {
+        ESP_LOGI(TAG, "Platform ended session normally; ending conversation");
+        end_conversation("platform closed session");
+    } else if (type == EV_WS_DISCONNECTED) {
+        d3_preconnect_ready = false;
+        d3_preconnect_deadline_ms = 0;
+        d3_retry_pending = false;
+        d3_preconnect_url[0] = 0;
+        d3_preconnect_token[0] = 0;
+        schedule_standby_preconnect_retry("transport disconnected");
+        if (session_requested) recover_session("WebSocket transport disconnected");
+    }
 }
 
 /* MQTT 只触发唤醒；在线会话由平台直接插播，不重连、不重复提交 task_ids。 */
@@ -792,7 +809,8 @@ static void main_task(void *arg)
                   event.type != EV_WS_PRECONNECT_READY &&
                   event.type != EV_WS_DISCONNECTED &&
                   event.type != EV_WS_ERROR &&
-                  event.type != EV_WS_AUTH_FAILED))) continue;
+                  event.type != EV_WS_AUTH_FAILED &&
+                  event.type != EV_WS_SESSION_CLOSED))) continue;
             switch (event.type) {
             case EV_WIFI_GOT_IP:
                 if (provisioning_service_is_active() || wifi_service_get_state() != WIFI_STATE_GOT_IP) break;
@@ -915,14 +933,10 @@ static void main_task(void *arg)
                 }
                 start_audio_session(reminder_task ? "MQTT wake" : "wake/reconnect");
                 break;
+
+            case EV_WS_SESSION_CLOSED:
             case EV_WS_DISCONNECTED:
-                d3_preconnect_ready = false;
-                d3_preconnect_deadline_ms = 0;
-                d3_retry_pending = false;
-                d3_preconnect_url[0] = 0;
-                d3_preconnect_token[0] = 0;
-                schedule_standby_preconnect_retry("transport disconnected");
-                if (session_requested) recover_session("WebSocket transport disconnected");
+                handle_ws_session_end_event(event.type);
                 break;
             case EV_WS_ERROR:
                 schedule_standby_preconnect_retry("transport error");

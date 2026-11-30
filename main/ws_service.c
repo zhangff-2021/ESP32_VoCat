@@ -291,6 +291,10 @@ static void handle_frame(const rx_frame_t *packet)
         preconnect_expires_in = msg.preconnect_expires_in;
         state = WS_STATE_PRECONNECTED;
         publish(EV_WS_PRECONNECT_READY, packet->generation);
+    } else if (msg.evt == PROTO_EVT_SESSION_CLOSED) {
+        ESP_LOGI(TAG, "Platform closed session reason=%s",
+                 msg.session_close_reason[0] ? msg.session_close_reason : "unknown");
+        publish(EV_WS_SESSION_CLOSED, packet->generation);
     } else if (msg.evt == PROTO_EVT_ERROR) {
         log_server_error(&msg);
         bool auth_failed = state == WS_STATE_AUTHING || preconnect_auth_sent ||
