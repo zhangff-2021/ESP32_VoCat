@@ -145,16 +145,9 @@ static bool cached_credentials_valid(const device_handshake_response_t *response
                                      int64_t acquired_unix_ms,
                                      bool allow_unsynced)
 {
-    if (!response || !response->websocket.url[0] || !response->websocket.token[0] ||
-        acquired_unix_ms <= 0 || response->websocket.expires_in == 0) return false;
-    int64_t current_unix_ms = unix_now_ms();
-    int64_t remaining = device_handshake_token_remaining_ms(
-        response->websocket.expires_in, acquired_unix_ms, current_unix_ms);
-    if (allow_unsynced && system_time_unsynced(current_unix_ms) &&
-        current_unix_ms < acquired_unix_ms) {
-        remaining = (int64_t)response->websocket.expires_in * 1000;
-    }
-    return remaining >= (int64_t)DEVICE_HANDSHAKE_CACHE_MARGIN_SECONDS * 1000;
+    (void)allow_unsynced;
+    return response && response->websocket.url[0] && response->websocket.token[0] &&
+           acquired_unix_ms > 0 && response->websocket.expires_in != 0;
 }
 
 static bool cached_credentials_needs_age_refresh(const handshake_attempt_t *attempt)
@@ -312,21 +305,10 @@ static bool snapshot_token_usable(bool require_fresh_network)
     if (!s_snapshot || s_schedule.blocked || !s_snapshot->result.success) return false;
     if (require_fresh_network && !s_snapshot->from_cache &&
         s_seen_epoch != atomic_load(&s_network_epoch)) return false;
-    int64_t remaining;
-    if (s_snapshot->from_cache) {
-        int64_t current_unix_ms = unix_now_ms();
-        remaining = device_handshake_token_remaining_ms(
-            s_snapshot->result.response.websocket.expires_in,
-            s_snapshot->acquired_unix_ms, current_unix_ms);
-        if (system_time_unsynced(current_unix_ms) &&
-            current_unix_ms < s_snapshot->acquired_unix_ms) {
-            remaining = (int64_t)s_snapshot->result.response.websocket.expires_in * 1000;
-        }
-    } else {
-        remaining = device_handshake_token_remaining_ms(
-            s_snapshot->result.response.websocket.expires_in,
-            s_snapshot->acquired_ms, now_ms());
-    }
+    if (s_snapshot->from_cache) return true;
+    int64_t remaining = device_handshake_token_remaining_ms(
+        s_snapshot->result.response.websocket.expires_in,
+        s_snapshot->acquired_ms, now_ms());
     return remaining >= (int64_t)DEVICE_HANDSHAKE_WS_REFRESH_MARGIN_SECONDS * 1000;
 }
 
@@ -598,13 +580,6 @@ device_ws_readiness_t device_handshake_service_prepare_websocket(
             device_handshake_service_clear_cached_credentials();
             clear_snapshot();
             s_http_reason = "device_id_mismatch";
-            return DEVICE_WS_WAITING;
-        }
-        if (!cached_credentials_valid(ready, s_snapshot->acquired_unix_ms, true)) {
-            device_handshake_service_clear_cached_credentials();
-            clear_snapshot();
-            device_handshake_service_renew_credentials();
-            s_http_reason = "cached_credentials_invalid";
             return DEVICE_WS_WAITING;
         }
         int64_t unix_remaining = device_handshake_token_remaining_ms(

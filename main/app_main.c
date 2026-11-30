@@ -174,7 +174,7 @@ static bool wake_feed_allowed(void *user_data)
 static bool background_http_allowed(void)
 {
     if (provisioning_service_is_active()) return false;
-    if (session_requested || conversation_active || cleanup_pending || reminder_task) return false;
+    if (conversation_active || cleanup_pending || reminder_task) return false;
     ws_conn_state_t state = ws_service_get_state();
     return state == WS_STATE_DISCONNECTED || state == WS_STATE_PRECONNECTED;
 }

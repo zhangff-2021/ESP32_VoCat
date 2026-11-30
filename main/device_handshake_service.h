@@ -17,11 +17,12 @@ void device_handshake_service_poll(bool network_available, bool allow_background
 esp_err_t device_handshake_service_refresh(void);
 
 /* 返回只读 RAM 快照，未成功/断网时为 NULL；借用至下一次 poll/refresh。
- * 新建语音连接必须先调用 prepare_websocket 检查 TTL，并由 WS 服务复制凭据。 */
+ * 新建语音连接必须先调用 prepare_websocket 检查结构/身份，并由 WS 服务复制凭据。 */
 const device_handshake_response_t *device_handshake_service_get_configuration(void);
 
 /* 冷启动快速路径：用上次成功握手缓存的 WS/MQTT 配置先建连，不等待 HTTPS。
- * 缓存仍按服务端 expires_in 校验；永久错误或鉴权拒绝后必须调用 clear。 */
+ * 缓存只做结构和设备身份校验，token 剩余时间只用于日志/后台刷新；
+ * 永久错误或鉴权拒绝后必须调用 clear。 */
 void device_handshake_service_clear_cached_credentials(void);
 
 typedef enum {
