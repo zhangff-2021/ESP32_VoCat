@@ -8,6 +8,8 @@
 #include <string.h>
 
 #define FACE_FRAME_MS 50
+#define FACE_WINK_PERIOD_TICKS 80
+#define FACE_WINK_DURATION_TICKS 14
 #define EYE_WIDTH 125
 #define EYE_HEIGHT 160
 #define EYE_PIXELS (EYE_WIDTH * EYE_HEIGHT)
@@ -157,7 +159,10 @@ void ui_face_update(ui_status_t status, bool visible, int64_t now_ms)
     s_next_frame_ms = s_started_ms + ((int64_t)tick + 1) * FACE_FRAME_MS;
     bool indicator = status == UI_STATUS_LISTENING || status == UI_STATUS_SPEAKING;
     if (s_ready) {
-        ui_animation_id_t id = status == UI_STATUS_WAIT_REPLY ? UI_ANIM_THINKING : UI_ANIM_NEUTRAL;
+        bool winking = status == UI_STATUS_WAIT_WAKE &&
+                       tick % FACE_WINK_PERIOD_TICKS < FACE_WINK_DURATION_TICKS;
+        ui_animation_id_t id = status == UI_STATUS_WAIT_REPLY ? UI_ANIM_THINKING :
+                               winking ? UI_ANIM_WINKING : UI_ANIM_NEUTRAL;
         unsigned frame = tick % s_animations[id].frame_count;
         if (status != UI_STATUS_WAIT_WAKE && status != UI_STATUS_WAIT_REPLY && !indicator) frame = 0;
         s_ready = update_eye(id, frame);

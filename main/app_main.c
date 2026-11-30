@@ -712,7 +712,11 @@ static void update_ui_snapshot(int64_t now)
         case APP_STATE_WS_CONNECTING:
         case APP_STATE_WS_CONNECTING_WAKE: snapshot.status = UI_STATUS_CONNECTING; break;
         case APP_STATE_ERROR: snapshot.status = UI_STATUS_ERROR; break;
-        default: snapshot.status = session_requested ? UI_STATUS_CONNECTING : UI_STATUS_WAIT_WAKE; break;
+        default:
+            snapshot.status = session_requested ? UI_STATUS_CONNECTING :
+                (d3_preconnect_ready && ws_service_get_state() == WS_STATE_PRECONNECTED)
+                    ? UI_STATUS_WAIT_WAKE : UI_STATUS_PRECONNECTING;
+            break;
         }
     }
     ui_service_update(&snapshot);
