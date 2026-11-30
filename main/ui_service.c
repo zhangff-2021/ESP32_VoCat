@@ -66,8 +66,8 @@ static const char *status_text(ui_status_t status)
     case UI_STATUS_STARTING: return "正在启动";
     case UI_STATUS_OFFLINE: return "网络未连接";
     case UI_STATUS_WIFI_CONNECTING: return "正在连接网络";
-    case UI_STATUS_CONNECTING: return "正在连接平台";
-    case UI_STATUS_PRECONNECTING: return "连接系统中...";
+    case UI_STATUS_CONNECTING:
+    case UI_STATUS_PRECONNECTING: return "正在连接平台";
     case UI_STATUS_WAIT_WAKE:
     case UI_STATUS_LISTENING:
     case UI_STATUS_WAIT_REPLY:
