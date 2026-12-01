@@ -1606,66 +1606,6 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     return esp_websocket_client_send_with_opcode(client, WS_TRANSPORT_OPCODES_TEXT, (const uint8_t *)data, len, timeout);
 }
 
-int esp_websocket_client_send_text_no_abort(esp_websocket_client_handle_t client, const char *data, int len, TickType_t timeout)
-{
-    int ret = -1;
-    int need_write = len;
-    int wlen = 0, widx = 0;
-    bool contained_fin = true;
-
-    if (client == NULL || len < 0 || (data == NULL && len > 0)) return -1;
-    if (!esp_websocket_client_is_connected(client) || client->transport == NULL) return -1;
-
-#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
-    if (xSemaphoreTakeRecursive(client->tx_lock, timeout) != pdPASS) return -1;
-#else
-    if (xSemaphoreTakeRecursive(client->lock, timeout) != pdPASS) return -1;
-#endif
-
-    if (esp_websocket_new_buf(client, true) != ESP_OK) {
-#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
-        xSemaphoreGiveRecursive(client->tx_lock);
-#else
-        xSemaphoreGiveRecursive(client->lock);
-#endif
-        return -1;
-    }
-
-    while (widx < len || need_write == 0) {
-        int send_opcode = WS_TRANSPORT_OPCODES_TEXT;
-        if (need_write > client->buffer_size) {
-            need_write = client->buffer_size;
-        } else if (contained_fin) {
-            send_opcode |= WS_TRANSPORT_OPCODES_FIN;
-        }
-        memcpy(client->tx_buffer, data + widx, need_write);
-        int transport_timeout_ms = (timeout == portMAX_DELAY) ? -1 : timeout * portTICK_PERIOD_MS;
-        wlen = esp_transport_ws_send_raw(client->transport, send_opcode,
-                                         (char *)client->tx_buffer, need_write, transport_timeout_ms);
-        if (wlen != need_write) {
-            ret = wlen <= 0 ? -1 : wlen;
-            esp_websocket_free_buf(client, true);
-#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
-            xSemaphoreGiveRecursive(client->tx_lock);
-#else
-            xSemaphoreGiveRecursive(client->lock);
-#endif
-            return ret;
-        }
-        widx += wlen;
-        need_write = len - widx;
-        if (widx == len) break;
-    }
-
-    esp_websocket_free_buf(client, true);
-#ifdef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
-    xSemaphoreGiveRecursive(client->tx_lock);
-#else
-    xSemaphoreGiveRecursive(client->lock);
-#endif
-    return widx;
-}
-
 esp_transport_handle_t esp_websocket_client_get_transport(esp_websocket_client_handle_t client)
 {
     if (client == NULL) {

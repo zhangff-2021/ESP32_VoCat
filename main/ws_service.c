@@ -21,8 +21,6 @@
 
 static const char *TAG = "ws_service";
 
-#define WS_CONTROL_SEND_TIMEOUT_MS 250
-
 static esp_websocket_client_handle_t client;
 static atomic_int state = WS_STATE_DISCONNECTED;
 static atomic_uint generation = 1;
@@ -562,8 +560,8 @@ esp_err_t ws_service_authenticate(void)
     } else {
         len = proto_build_auth_frame(auth, capacity, token);
     }
-    esp_err_t err = len && esp_websocket_client_send_text_no_abort(client, auth, len,
-                    pdMS_TO_TICKS(WS_CONTROL_SEND_TIMEOUT_MS)) == (int)len
+    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len,
+                    pdMS_TO_TICKS(1000)) == (int)len
                     ? ESP_OK : ESP_FAIL;
     if (err == ESP_OK && reminder_task_count)
         ESP_LOGI(TAG, "Reminder auth sent: device_id=%s task_count=%u (token redacted)",
@@ -586,8 +584,8 @@ esp_err_t ws_service_preconnect(void)
     char *auth = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!auth) return ESP_ERR_NO_MEM;
     size_t len = proto_build_preconnect_auth_frame(auth, capacity, token);
-    esp_err_t err = len && esp_websocket_client_send_text_no_abort(client, auth, len,
-                    pdMS_TO_TICKS(WS_CONTROL_SEND_TIMEOUT_MS)) == (int)len
+    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len,
+                    pdMS_TO_TICKS(1000)) == (int)len
                     ? ESP_OK : ESP_FAIL;
     if (err == ESP_OK) preconnect_auth_sent = true;
     volatile char *wipe = auth;
@@ -694,8 +692,8 @@ esp_err_t ws_service_send_json(const char *text)
     if (!client || state != WS_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
     if (!text) return ESP_ERR_INVALID_ARG;
     size_t len = strlen(text);
-    int sent = esp_websocket_client_send_text_no_abort(client, text, len,
-                    pdMS_TO_TICKS(WS_CONTROL_SEND_TIMEOUT_MS));
+    int sent = esp_websocket_client_send_text(client, text, len,
+                    pdMS_TO_TICKS(1000));
     if (sent == (int)len) return ESP_OK;
     int poll_write = -1;
     esp_transport_handle_t transport = esp_websocket_client_get_transport(client);
