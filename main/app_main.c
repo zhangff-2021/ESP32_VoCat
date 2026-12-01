@@ -71,7 +71,7 @@ static int64_t s_brightness_save_at_ms;
 static bool s_ui_ready;
 
 #define MAIN_TASK_PRIORITY   5
-#define MAIN_TASK_STACK     8192
+#define MAIN_TASK_STACK     16384
 
 /* ── 系统初始化 ─────────────────────────────────────────────── */
 
@@ -153,6 +153,8 @@ static int64_t d3_preconnect_deadline_ms;
 static char d3_preconnect_url[PROTO_WS_URL_MAX + 1];
 static char d3_preconnect_token[PROTO_AUTH_TOKEN_MAX + 1];
 static bool d3_retry_pending;
+static bool recovery_pending;
+static uint32_t recovery_attempts;
 static bool mqtt_network_active;
 static bool transfer_session_requested;
 
@@ -258,6 +260,8 @@ static void end_conversation(const char *reason)
     d3_retry_pending = false;
     voice_auth_refresh_used = awaiting_voice_auth = waiting_for_credentials = false;
     retry_at_ms = auth_deadline_ms = resume_deadline_ms = 0;
+    recovery_pending = false;
+    recovery_attempts = 0;
     standby_retry_at_ms = now_ms() + 1000;
     d3_retry_pending = false;
     /* WS 关闭即平台挂断；不发送额外结束或 cancel 帧。 */
@@ -270,7 +274,19 @@ static void end_conversation(const char *reason)
 static void recover_session(const char *reason)
 {
     if (!session_requested || provisioning_service_is_active()) return;
+    if (recovery_pending) {
+        ESP_LOGW(TAG, "Session recovery already pending; ignoring: %s", reason);
+        return;
+    }
     ESP_LOGW(TAG, "Session recovery: %s", reason);
+    recovery_pending = true;
+    recovery_attempts++;
+    if (recovery_attempts > 2) {
+        ESP_LOGE(TAG, "Session recovery limit reached (%u); ending conversation: %s",
+                 recovery_attempts, reason);
+        end_conversation("session recovery limit reached");
+        return;
+    }
     if (!resume_deadline_ms) resume_deadline_ms = now_ms() + 60000;
     conversation_active = false;
     stop_session_audio();
@@ -333,6 +349,17 @@ static void prepare_standby_websocket(void)
     }
     esp_err_t err = ws_service_set_credentials(configuration->websocket.url,
                                                configuration->websocket.token);
+    if (err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "D3 standby reset stale WebSocket state before retry");
+        (void)ws_service_force_reset();
+        d3_preconnect_ready = false;
+        d3_preconnect_deadline_ms = 0;
+        d3_preconnect_url[0] = 0;
+        d3_preconnect_token[0] = 0;
+        standby_retry_at_ms = now_ms() + D3_PRECONNECT_RETRY_MS;
+        d3_retry_pending = true;
+        return;
+    }
     if (err == ESP_OK) {
         wifi_service_set_net_active(true);
         err = ws_service_connect();
@@ -370,6 +397,21 @@ static void schedule_standby_preconnect_retry(const char *reason)
     }
 }
 
+static void reset_d3_for_network_change(const char *reason)
+{
+    d3_preconnect_ready = false;
+    d3_preconnect_deadline_ms = 0;
+    d3_preconnect_url[0] = 0;
+    d3_preconnect_token[0] = 0;
+    d3_retry_pending = false;
+    standby_retry_at_ms = 0;
+    retry_at_ms = 0;
+    auth_deadline_ms = 0;
+    awaiting_voice_auth = false;
+    (void)ws_service_force_reset();
+    ESP_LOGW(TAG, "D3 preconnect reset: %s", reason);
+}
+
 static int64_t d3_preconnect_refresh_delay_ms(void)
 {
     uint32_t expires = ws_service_get_preconnect_expires_in();
@@ -384,6 +426,7 @@ static void retry_voice_connection(int64_t now)
 {
     if (!session_requested || cleanup_pending || !retry_at_ms || now < retry_at_ms ||
         wifi_service_get_state() != WIFI_STATE_GOT_IP || provisioning_service_is_active()) return;
+    recovery_pending = false;
     const device_handshake_response_t *configuration = NULL;
     device_ws_readiness_t readiness = device_handshake_service_prepare_websocket(&configuration);
     if (readiness == DEVICE_WS_BLOCKED) {
@@ -512,6 +555,8 @@ static void start_conversation(const char *reason)
     device_handshake_service_cancel_inflight();
     resume_deadline_ms = now_ms() + 60000;
     voice_auth_refresh_used = awaiting_voice_auth = waiting_for_credentials = false;
+    recovery_pending = false;
+    recovery_attempts = 0;
     if (wake_word_set_mode(WAKE_WORD_MODE_LITE) != ESP_OK) {
         end_conversation("could not prepare microphone");
         return;
@@ -595,6 +640,7 @@ static void enter_provisioning(const char *reason)
     if (provisioning_service_is_active()) return;
     release_reminder(true);
     end_conversation(reason);
+    reset_d3_for_network_change(reason);
     esp_err_t err = provisioning_service_start();
     if (err == ESP_OK) {
         app_state_set(APP_STATE_PROVISIONING);
@@ -857,6 +903,7 @@ static void main_task(void *arg)
                     enter_provisioning("Wi-Fi connection failed");
                 } else {
                     end_conversation("Wi-Fi disconnected");
+                    reset_d3_for_network_change("Wi-Fi disconnected");
                 }
                 break;
             /* 按键和 UI 共用业务动作；所有网络/Codec/NVS 操作留在主任务。 */

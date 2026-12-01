@@ -50,6 +50,8 @@ esp_err_t ws_service_init(void);
 esp_err_t ws_service_set_credentials(const char *url, const char *token);
 esp_err_t ws_service_connect(void);
 esp_err_t ws_service_disconnect(void);
+/* 网络/配网等异常路径使用：幂等清理残留 transport 与会话状态。 */
+esp_err_t ws_service_force_reset(void);
 esp_err_t ws_service_deinit(void);
 
 /**

@@ -317,11 +317,32 @@ int esp_websocket_client_send_bin_partial(esp_websocket_client_handle_t client, 
 int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const char *data, int len, TickType_t timeout);
 
 /**
+ * @brief Send text frame without blocking the TX path on retries or aborting the connection.
+ *        Intended for short control frames whose failure can be handled by the caller.
+ */
+int esp_websocket_client_send_text_no_abort(esp_websocket_client_handle_t client, const char *data, int len, TickType_t timeout);
+
+/**
  * @brief Get the underlying transport handle for send-path diagnostics.
  *
  * @return transport handle, or NULL when the client is not available.
  */
 esp_transport_handle_t esp_websocket_client_get_transport(esp_websocket_client_handle_t client);
+
+/**
+ * @brief Get the underlying payload transport handle (e.g. SSL under WS).
+ */
+esp_transport_handle_t esp_websocket_client_get_payload_transport(esp_websocket_client_handle_t client);
+
+/**
+ * @brief Save the underlying TLS session for later resumption.
+ */
+esp_err_t esp_websocket_client_save_tls_session(esp_websocket_client_handle_t client);
+
+/**
+ * @brief Reuse a previously saved TLS session on the next connect.
+ */
+esp_err_t esp_websocket_client_use_tls_session(esp_websocket_client_handle_t client);
 
 /**
  * @brief      Write textual data to the WebSocket connection and sends it without setting the FIN flag(data send with WS OPCODE=01, i.e. text)
