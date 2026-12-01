@@ -66,8 +66,8 @@ static const char *status_text(ui_status_t status)
     case UI_STATUS_STARTING: return "正在启动";
     case UI_STATUS_OFFLINE: return "网络未连接";
     case UI_STATUS_WIFI_CONNECTING: return "正在连接网络";
-    case UI_STATUS_CONNECTING:
-    case UI_STATUS_PRECONNECTING: return "正在连接平台";
+    case UI_STATUS_CONNECTING: return "正在连接平台";
+    case UI_STATUS_PRECONNECTING: return NULL; /* 待机预连接用闭眼表情表示不可服务。 */
     case UI_STATUS_WAIT_WAKE:
     case UI_STATUS_LISTENING:
     case UI_STATUS_WAIT_REPLY:
@@ -146,8 +146,7 @@ static void render(void)
         break;
     }
     /* 滑入时保留原表情作背景；滑出前恢复首页，随后冻结到过渡结束。 */
-    if (!s_menu_sliding) ui_face_update(s_state.status,
-        s_page == UI_PAGE_HOME && s_state.status != UI_STATUS_PRECONNECTING, now_ms());
+    if (!s_menu_sliding) ui_face_update(s_state.status, s_page == UI_PAGE_HOME, now_ms());
     s_dirty = false;
 }
 
@@ -166,8 +165,7 @@ static void set_page(ui_page_t page)
         set_layer_visible(s_home_layer, true);
         set_layer_visible(s_menu_layer, true);
         lv_obj_set_y(s_menu_layer, slide_in ? MENU_HEIGHT : 0);
-        if (slide_out) ui_face_update(s_state.status,
-            s_state.status != UI_STATUS_PRECONNECTING, now_ms());
+        if (slide_out) ui_face_update(s_state.status, true, now_ms());
         s_slide_started_ms = now_ms();
         s_slide_next_ms = s_slide_started_ms;
     } else {
@@ -233,8 +231,7 @@ static void ui_task(void *arg)
         handle_touch(touch_service_poll());
         update_menu_slide(now_ms());
         if (s_dirty) render();
-        else if (!s_menu_sliding) ui_face_update(s_state.status,
-            s_page == UI_PAGE_HOME && s_state.status != UI_STATUS_PRECONNECTING, now_ms());
+        else if (!s_menu_sliding) ui_face_update(s_state.status, s_page == UI_PAGE_HOME, now_ms());
         lv_timer_handler();
         vTaskDelay(pdMS_TO_TICKS(10)); /* 50 ms 动画节拍的检查精度；DMA 等待仍让出 CPU。 */
     }
