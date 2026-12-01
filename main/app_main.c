@@ -1003,6 +1003,9 @@ static void main_task(void *arg)
                 d3_preconnect_url[0] = 0;
                 d3_preconnect_token[0] = 0;
                 device_handshake_service_clear_cached_credentials();
+                if (!device_handshake_service_renew_credentials()) {
+                    (void)device_handshake_service_refresh();
+                }
                 schedule_standby_preconnect_retry("authentication rejected");
                 if (session_requested) handle_voice_auth_failure("gateway authentication rejected");
                 break;

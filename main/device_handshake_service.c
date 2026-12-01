@@ -61,8 +61,8 @@ static const char *TAG = "device_handshake";
 #define DEVICE_HANDSHAKE_CACHE_WS_KEY "ws_ws_v4"
 #define DEVICE_HANDSHAKE_CACHE_FW_KEY "ws_fw_v4"
 #define DEVICE_HANDSHAKE_CACHE_MAGIC 0x44335753u
-#define DEVICE_HANDSHAKE_CACHE_VERSION 4u
-#define DEVICE_HANDSHAKE_MAX_CACHE_AGE_MS (12LL * 60LL * 60LL * 1000LL)
+#define DEVICE_HANDSHAKE_CACHE_VERSION 5u
+#define DEVICE_HANDSHAKE_MAX_CACHE_AGE_MS (13LL * 60LL * 60LL * 1000LL)
 static device_handshake_config_t *s_config;
 static device_handshake_schedule_t s_schedule;
 static bool s_initialized, s_pending, s_disabled;
@@ -92,6 +92,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     int64_t acquired_unix_ms;
+    int64_t acquired_monotonic_ms;
     char device_id[65];
     uint32_t expires_in;
 } cached_handshake_blob_t;
@@ -171,6 +172,7 @@ void device_handshake_service_clear_cached_credentials(void)
     nvs_erase_key(handle, DEVICE_HANDSHAKE_CACHE_FW_KEY);
     nvs_commit(handle);
     nvs_close(handle);
+    clear_snapshot();
 }
 
 static void save_cached_credentials(const handshake_attempt_t *attempt)
@@ -189,6 +191,7 @@ static void save_cached_credentials(const handshake_attempt_t *attempt)
         .magic = DEVICE_HANDSHAKE_CACHE_MAGIC,
         .version = DEVICE_HANDSHAKE_CACHE_VERSION,
         .acquired_unix_ms = acquired_unix_ms,
+        .acquired_monotonic_ms = attempt->acquired_ms,
         .expires_in = response->websocket.expires_in,
     };
     snprintf(blob.device_id, sizeof(blob.device_id), "%s", s_config->device_id);
@@ -276,6 +279,16 @@ static bool load_cached_credentials(handshake_attempt_t **attempt_out)
         snprintf(attempt->result.response.firmware.url,
                  sizeof(attempt->result.response.firmware.url), "%s", fw_blob.url);
         attempt->acquired_unix_ms = blob.acquired_unix_ms;
+        if (blob.acquired_monotonic_ms > 0 && blob.acquired_monotonic_ms <= now_ms()) {
+            attempt->acquired_ms = blob.acquired_monotonic_ms;
+        } else {
+            int64_t now_unix_ms = unix_now_ms();
+            if (now_unix_ms > attempt->acquired_unix_ms) {
+                attempt->acquired_ms = now_ms() - (now_unix_ms - attempt->acquired_unix_ms);
+            } else {
+                attempt->acquired_ms = now_ms();
+            }
+        }
         attempt->from_cache = true;
         attempt->network_epoch = atomic_load(&s_network_epoch);
         attempt->generation = s_schedule.generation;
@@ -287,7 +300,6 @@ static bool load_cached_credentials(handshake_attempt_t **attempt_out)
         release_attempt(attempt);
         return false;
     }
-    attempt->acquired_ms = now_ms();
     *attempt_out = attempt;
     return true;
 }
@@ -300,16 +312,23 @@ static void on_network_event(void *arg, esp_event_base_t base, int32_t id, void 
         atomic_fetch_add(&s_network_epoch, 1);
 }
 
+static bool snapshot_token_remaining_ms(const handshake_attempt_t *attempt, int64_t *remaining_ms)
+{
+    if (!remaining_ms || !attempt || !attempt->result.success ||
+        attempt->result.response.websocket.expires_in == 0) return false;
+    *remaining_ms = device_handshake_token_remaining_ms(
+        attempt->result.response.websocket.expires_in, attempt->acquired_ms, now_ms());
+    return true;
+}
+
 static bool snapshot_token_usable(bool require_fresh_network)
 {
     if (!s_snapshot || s_schedule.blocked || !s_snapshot->result.success) return false;
     if (require_fresh_network && !s_snapshot->from_cache &&
         s_seen_epoch != atomic_load(&s_network_epoch)) return false;
-    if (s_snapshot->from_cache) return true;
-    int64_t remaining = device_handshake_token_remaining_ms(
-        s_snapshot->result.response.websocket.expires_in,
-        s_snapshot->acquired_ms, now_ms());
-    return remaining >= (int64_t)DEVICE_HANDSHAKE_WS_REFRESH_MARGIN_SECONDS * 1000;
+    int64_t remaining_ms = 0;
+    if (!snapshot_token_remaining_ms(s_snapshot, &remaining_ms)) return false;
+    return remaining_ms > 0;
 }
 
 /* 独立 namespace 是平台出厂身份；不读写 korvo_cfg/device_id（旧 YMOS 身份）。
@@ -575,6 +594,28 @@ device_ws_readiness_t device_handshake_service_prepare_websocket(
     bool cached = s_snapshot && s_snapshot->from_cache;
     const device_handshake_response_t *ready = device_handshake_service_get_configuration();
     if (!ready) return DEVICE_WS_WAITING;
+    int64_t remaining_ms = 0;
+    if (!snapshot_token_remaining_ms(s_snapshot, &remaining_ms)) {
+        device_handshake_service_clear_cached_credentials();
+        if (!device_handshake_service_renew_credentials()) {
+            (void)device_handshake_service_refresh();
+        }
+        s_http_reason = "token_time_base_invalid";
+        return DEVICE_WS_WAITING;
+    }
+    if (remaining_ms <= 0) {
+        device_handshake_service_clear_cached_credentials();
+        if (!device_handshake_service_renew_credentials()) {
+            (void)device_handshake_service_refresh();
+        }
+        s_http_reason = "token_expired";
+        return DEVICE_WS_WAITING;
+    }
+    if (remaining_ms < (int64_t)DEVICE_HANDSHAKE_WS_REFRESH_MARGIN_SECONDS * 1000) {
+        device_handshake_service_renew_credentials();
+        s_http_reason = "token_below_refresh_margin";
+        return DEVICE_WS_WAITING;
+    }
     if (cached) {
         if (strcmp(s_config->device_id, ready->mqtt.username) != 0) {
             device_handshake_service_clear_cached_credentials();
@@ -582,21 +623,8 @@ device_ws_readiness_t device_handshake_service_prepare_websocket(
             s_http_reason = "device_id_mismatch";
             return DEVICE_WS_WAITING;
         }
-        int64_t unix_remaining = device_handshake_token_remaining_ms(
-            ready->websocket.expires_in, s_snapshot->acquired_unix_ms, unix_now_ms());
-        if (unix_remaining < 0) unix_remaining = ready->websocket.expires_in * 1000;
         ESP_LOGI(TAG, "Using cached WS credentials for fast preconnect (remaining=%lld s)",
-                 (long long)(unix_remaining / 1000));
-    } else {
-        int64_t remaining = device_handshake_token_remaining_ms(
-            ready->websocket.expires_in, s_snapshot->acquired_ms, now_ms());
-        if (remaining < (int64_t)DEVICE_HANDSHAKE_WS_REFRESH_MARGIN_SECONDS * 1000) {
-            ESP_LOGI(TAG, "WebSocket token near expiry (%lld s); renewing before connect",
-                     (long long)(remaining / 1000));
-            device_handshake_service_renew_credentials();
-            s_http_reason = "token_below_refresh_margin";
-            return DEVICE_WS_WAITING;
-        }
+                 (long long)(remaining_ms / 1000));
     }
     *configuration = ready;
     return DEVICE_WS_READY;
