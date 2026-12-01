@@ -20,7 +20,6 @@
 #include <stdatomic.h>
 
 static const char *TAG = "ws_service";
-
 static esp_websocket_client_handle_t client;
 static atomic_int state = WS_STATE_DISCONNECTED;
 static atomic_uint generation = 1;
@@ -524,9 +523,7 @@ esp_err_t ws_service_connect(void)
     preconnect_expires_in = 0;
     reset_speech_status();
     esp_err_t err = esp_websocket_client_start(client);
-    if (err == ESP_OK) {
-        client_started = true;
-    }
+    if (err == ESP_OK) client_started = true;
     else {
         state = WS_STATE_ERROR;
         log_connection_memory("start-failed");
@@ -560,8 +557,7 @@ esp_err_t ws_service_authenticate(void)
     } else {
         len = proto_build_auth_frame(auth, capacity, token);
     }
-    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len,
-                    pdMS_TO_TICKS(1000)) == (int)len
+    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len, pdMS_TO_TICKS(1000)) == (int)len
                     ? ESP_OK : ESP_FAIL;
     if (err == ESP_OK && reminder_task_count)
         ESP_LOGI(TAG, "Reminder auth sent: device_id=%s task_count=%u (token redacted)",
@@ -584,8 +580,7 @@ esp_err_t ws_service_preconnect(void)
     char *auth = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!auth) return ESP_ERR_NO_MEM;
     size_t len = proto_build_preconnect_auth_frame(auth, capacity, token);
-    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len,
-                    pdMS_TO_TICKS(1000)) == (int)len
+    esp_err_t err = len && esp_websocket_client_send_text(client, auth, len, pdMS_TO_TICKS(1000)) == (int)len
                     ? ESP_OK : ESP_FAIL;
     if (err == ESP_OK) preconnect_auth_sent = true;
     volatile char *wipe = auth;
@@ -650,26 +645,6 @@ esp_err_t ws_service_disconnect(void)
     if (was_started) log_connection_memory("after-stop");
     return ESP_OK;
 }
-
-esp_err_t ws_service_force_reset(void)
-{
-    if (!client) {
-        state = WS_STATE_DISCONNECTED;
-        client_started = false;
-        preconnect_auth_sent = false;
-        preconnect_expires_in = 0;
-        return ESP_OK;
-    }
-
-    esp_err_t err = ws_service_disconnect();
-    if (err != ESP_OK) ESP_LOGW(TAG, "Force reset: disconnect returned %s", esp_err_to_name(err));
-    client_started = false;
-    state = WS_STATE_DISCONNECTED;
-    preconnect_auth_sent = false;
-    preconnect_expires_in = 0;
-    return ESP_OK;
-}
-
 esp_err_t ws_service_deinit(void)
 {
     if (!client) return ESP_OK;
@@ -692,8 +667,7 @@ esp_err_t ws_service_send_json(const char *text)
     if (!client || state != WS_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
     if (!text) return ESP_ERR_INVALID_ARG;
     size_t len = strlen(text);
-    int sent = esp_websocket_client_send_text(client, text, len,
-                    pdMS_TO_TICKS(1000));
+    int sent = esp_websocket_client_send_text(client, text, len, pdMS_TO_TICKS(1000));
     if (sent == (int)len) return ESP_OK;
     int poll_write = -1;
     esp_transport_handle_t transport = esp_websocket_client_get_transport(client);

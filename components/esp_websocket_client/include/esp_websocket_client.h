@@ -324,21 +324,6 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
 esp_transport_handle_t esp_websocket_client_get_transport(esp_websocket_client_handle_t client);
 
 /**
- * @brief Get the underlying payload transport handle (e.g. SSL under WS).
- */
-esp_transport_handle_t esp_websocket_client_get_payload_transport(esp_websocket_client_handle_t client);
-
-/**
- * @brief Save the underlying TLS session for later resumption.
- */
-esp_err_t esp_websocket_client_save_tls_session(esp_websocket_client_handle_t client);
-
-/**
- * @brief Reuse a previously saved TLS session on the next connect.
- */
-esp_err_t esp_websocket_client_use_tls_session(esp_websocket_client_handle_t client);
-
-/**
  * @brief      Write textual data to the WebSocket connection and sends it without setting the FIN flag(data send with WS OPCODE=01, i.e. text)
  *
  *  Notes:

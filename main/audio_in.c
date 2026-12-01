@@ -32,8 +32,6 @@ static const char *TAG = "audio_in";
  * 不改变 AFE/Wi-Fi/lwIP 的绑定，避免全双工时编码、解码串在同一核心。 */
 #define AUDIO_UPLOAD_CORE 0
 #define AUDIO_UPLOAD_PRIORITY 4
-#define AUDIO_SEND_FAILURE_LIMIT 5
-#define AUDIO_SEND_FAILURE_WINDOW_MS 1000
 
 /** 全局句柄（供 app_state.c 启动时使用） */
 static audio_in_handle_t s_audio_handle = NULL;
@@ -73,8 +71,6 @@ struct audio_in_impl {
     uint32_t                 stats_packets, encode_max_us, send_max_us;
     uint64_t                 encode_work_us, send_work_us; /* 含调度等待的累计墙钟时间 */
     uint32_t                 sent_end; /* h->lock 保护，成功发送后才推进 */
-    uint32_t                 consecutive_send_failures;
-    int64_t                  first_send_failure_ms;
 
     /* 任务 */
     TaskHandle_t             task_h;
@@ -214,25 +210,6 @@ static void fail_audio_upload(audio_in_handle_t h, esp_err_t err)
     event_bus_publish(EV_AUDIO_UPLOAD_FAILED, (void *)(uintptr_t)h->connection_generation, 0);
 }
 
-static bool handle_audio_send_failure(audio_in_handle_t h, esp_err_t err)
-{
-    if (!h->running) return false;
-    h->consecutive_send_failures++;
-    int64_t now = esp_timer_get_time() / 1000;
-    if (h->consecutive_send_failures == 1) h->first_send_failure_ms = now;
-    if (h->consecutive_send_failures <= AUDIO_SEND_FAILURE_LIMIT &&
-        now - h->first_send_failure_ms < AUDIO_SEND_FAILURE_WINDOW_MS) {
-        ESP_LOGW(TAG, "Audio send failed; dropping frame (%s), consecutive=%u",
-                 esp_err_to_name(err), h->consecutive_send_failures);
-        return false;
-    }
-    ESP_LOGW(TAG, "Audio send failed too long: consecutive=%u, window=%lld ms",
-             h->consecutive_send_failures,
-             (long long)(now - h->first_send_failure_ms));
-    fail_audio_upload(h, err);
-    return true;
-}
-
 /* 暂停在拷贝下一批采样或发送前确认，保留半包。不得在持缓存锁/播放锁时等待。 */
 static bool wait_upload_enabled(audio_in_handle_t h)
 {
@@ -293,17 +270,11 @@ static void encode_and_send(audio_in_handle_t h, const int16_t *pcm, size_t pcm_
                 if (send_us > h->send_max_us) h->send_max_us = send_us;
                 if (err == ESP_OK) {
                     ++h->stats_packets;
-                    if (h->consecutive_send_failures) {
-                        ESP_LOGI(TAG, "Audio upload recovered after %u dropped frames",
-                                 h->consecutive_send_failures);
-                        h->consecutive_send_failures = 0;
-                        h->first_send_failure_ms = 0;
-                    }
                     xSemaphoreTake(h->lock, portMAX_DELAY);
                     h->sent_end = sample_start + consumed;
                     xSemaphoreGive(h->lock);
                 }
-                else handle_audio_send_failure(h, err);
+                else fail_audio_upload(h, err);
             } else {
                 /* 编码失败交给主任务恢复，不能静默跳过一句话中的采样。 */
                 ESP_LOGW(TAG, "Opus encode failed: %d", opus_len);
@@ -487,8 +458,6 @@ esp_err_t audio_in_start_from_ringbuf(audio_in_handle_t h, RingbufHandle_t ringb
     h->ringbuf = ringbuf;
     h->running = true;
     h->connection_generation = ws_service_generation();
-    h->consecutive_send_failures = 0;
-    h->first_send_failure_ms = 0;
     h->opus_samples = 0;
     atomic_store(&h->paused, false);
     wake_word_audio_progress_t progress;
