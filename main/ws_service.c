@@ -352,6 +352,7 @@ static void on_ws(void *arg, esp_event_base_t base, int32_t id, void *event)
         publish(EV_WS_CONNECTED, gen);
     } else if (id == WEBSOCKET_EVENT_DISCONNECTED || id == WEBSOCKET_EVENT_CLOSED) {
         state = WS_STATE_DISCONNECTED;
+        client_started = false;
         preconnect_auth_sent = false;
         reset_speech_status();
         log_transport_error("disconnected", event);
@@ -359,6 +360,7 @@ static void on_ws(void *arg, esp_event_base_t base, int32_t id, void *event)
         publish(EV_WS_DISCONNECTED, gen);
     } else if (id == WEBSOCKET_EVENT_ERROR) {
         state = WS_STATE_ERROR;
+        client_started = false;
         preconnect_auth_sent = false;
         reset_speech_status();
         log_transport_error("error", event);
