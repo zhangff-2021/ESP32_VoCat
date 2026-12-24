@@ -14,17 +14,6 @@ def main():
     root = Path(__file__).resolve().parents[1]
     output = root / "work/device-ota"
     output.mkdir(parents=True, exist_ok=True)
-    executable = output / "ota-checks.exe"
-    sources = [
-        "-Imanaged_components/espressif__cjson/cJSON",
-        "tests/device_ota_checks.c",
-        "tests/device_handshake_checks.c",
-        "tests/device_mqtt_checks.c",
-        "main/device_handshake.c",
-        "main/device_mqtt_protocol.c",
-        "main/device_handshake_http.c",
-        "managed_components/espressif__cjson/cJSON/cJSON.c",
-    ]
     base = [args.cc, "-std=c11", "-Wall", "-Werror", "-Imanaged_components/espressif__cjson/cJSON"]
     with (output / "checks.log").open("w", encoding="utf-8") as log:
         for source in ("tests/device_ota_checks.c", "tests/device_handshake_checks.c",

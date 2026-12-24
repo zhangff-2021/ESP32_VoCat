@@ -3,18 +3,21 @@
 #include "device_ota_policy.h"
 #include "device_mqtt_service.h"
 #include "device_handshake_service.h"
-#include "app_state.h"
-#include "event_bus.h"
-#include "ui_service.h"
+#include "tls_trust_anchor.h"
 #include "esp_app_desc.h"
+#include "esp_crt_bundle.h"
 #include "esp_err.h"
 #include "esp_https_ota.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_restart.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "mbedtls/sha256.h"
 
 #include <stdio.h>
 #include <strings.h>
@@ -25,14 +28,26 @@ static const char *TAG = "device_ota";
 #define OTA_NVS_KEY "deferral_v1"
 #define OTA_NVS_LAST_OTA_KEY "last_ota_v1"
 #define OTA_HEALTH_CHECK_TIMEOUT_MS 180000LL
-#define OTA_URL_INVALID_RETRIES 1u
+#define OTA_REFRESH_TIMEOUT_MS 60000LL
+#define OTA_ACK_RETRY_INTERVAL_MS 5000LL
+#define OTA_ACK_RETRY_LIMIT 12
+#define OTA_DOWNLOAD_STEPS_PER_POLL 2
+#define OTA_SHA_BUF_SIZE 4096
 
 typedef struct {
     char ota_id[DEVICE_OTA_MAX_ID + 1];
     char version[DEVICE_OTA_MAX_VERSION + 1];
     char url[1025];
     char sha256[65];
+    bool is_auto_update;
 } ota_offer_t;
+
+typedef struct {
+    char ota_id[DEVICE_OTA_MAX_ID + 1];
+    char result[16];
+    int attempts;
+    int64_t next_attempt_ms;
+} pending_ack_t;
 
 static device_ota_policy_t s_policy;
 static char s_last_active_ota_id[DEVICE_OTA_MAX_ID + 1];
@@ -42,12 +57,22 @@ static device_ota_phase_t s_phase;
 static bool s_confirm_requested, s_defer_requested;
 static bool s_should_prompt;
 static bool s_url_retry_available;
+static bool s_refresh_completed;
+static int64_t s_refresh_deadline_ms;
+static char s_auto_failed_version[DEVICE_OTA_MAX_VERSION + 1];
+static char s_auto_failed_sha256[65];
 static int64_t s_health_deadline_ms;
-static bool s_rollback_cancelled;
-static esp_ota_handle_t s_ota_handle;
-static bool s_handle_open;
+static bool s_just_cancelled_rollback;
+static esp_https_ota_handle_t s_https_ota;
+static volatile int s_http_status;
+static SemaphoreHandle_t s_lock;
+static StaticSemaphore_t s_lock_storage;
+static pending_ack_t s_pending_ack;
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
+static void lock_state(void) { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
+static void unlock_state(void) { if (s_lock) xSemaphoreGive(s_lock); }
 
 static bool device_ota_sha256_hex(const char *value)
 {
@@ -63,72 +88,38 @@ bool device_ota_is_upgrading(void) { return s_phase != DEVICE_OTA_IDLE; }
 bool device_ota_has_pending(void) { return s_pending.ota_id[0] != 0; }
 const char *device_ota_last_active_id(void) { return s_last_active_ota_id; }
 
-void device_ota_user_confirm(void) { s_confirm_requested = true; }
-void device_ota_user_defer(void) { s_defer_requested = true; }
+void device_ota_user_confirm(void) { lock_state(); s_confirm_requested = true; unlock_state(); }
+void device_ota_user_defer(void) { lock_state(); s_defer_requested = true; unlock_state(); }
 
 bool device_ota_should_prompt(void) { return s_should_prompt; }
 
 void device_ota_current_offer(char *version, size_t version_size)
 {
     if (!version || !version_size) return;
+    lock_state();
     snprintf(version, version_size, "%s", s_pending.version);
-}
-
-esp_err_t device_ota_init(void)
-{
-    nvs_handle_t handle = 0;
-    esp_err_t err = nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle);
-    if (err == ESP_OK) {
-        size_t len = sizeof(s_policy);
-        err = nvs_get_blob(handle, OTA_NVS_KEY, &s_policy, &len);
-        nvs_close(handle);
-        if (err != ESP_OK || len != sizeof(s_policy)) {
-            memset(&s_policy, 0, sizeof(s_policy));
-        }
-        if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
-            size_t id_len = sizeof(s_last_active_ota_id);
-            if (nvs_get_str(handle, OTA_NVS_LAST_OTA_KEY, s_last_active_ota_id, &id_len) != ESP_OK) {
-                s_last_active_ota_id[0] = 0;
-            }
-            nvs_close(handle);
-        }
-    }
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    if (!running) {
-        ESP_LOGE(TAG, "Running OTA partition unavailable");
-        return ESP_ERR_NOT_FOUND;
-    }
-#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
-    esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        s_health_deadline_ms = now_ms() + OTA_HEALTH_CHECK_TIMEOUT_MS;
-        ESP_LOGI(TAG, "Pending verification after OTA reboot; health check timeout=%lld ms",
-                 (long long)OTA_HEALTH_CHECK_TIMEOUT_MS);
-    }
-#endif
-    return ESP_OK;
+    unlock_state();
 }
 
 static void save_deferral(void)
 {
     nvs_handle_t handle = 0;
     if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
-    esp_err_t err = ESP_OK;
+    esp_err_t err;
     if (s_policy.has_deferral) {
         err = nvs_set_blob(handle, OTA_NVS_KEY, &s_policy, sizeof(s_policy));
     } else {
         err = nvs_erase_key(handle, OTA_NVS_KEY);
     }
     if (err == ESP_OK) err = nvs_commit(handle);
-    esp_err_t close_err = nvs_close(handle);
-    if (err == ESP_OK) err = close_err;
+    nvs_close(handle);
     if (err != ESP_OK) ESP_LOGW(TAG, "Deferral save failed: %s", esp_err_to_name(err));
 }
 
 static void save_last_active_ota(const char *ota_id)
 {
     if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return;
+    if (!strcmp(s_last_active_ota_id, ota_id)) return;
     snprintf(s_last_active_ota_id, sizeof(s_last_active_ota_id), "%s", ota_id);
     nvs_handle_t handle = 0;
     if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
@@ -138,260 +129,382 @@ static void save_last_active_ota(const char *ota_id)
     if (err != ESP_OK) ESP_LOGW(TAG, "Last active OTA ID save failed: %s", esp_err_to_name(err));
 }
 
+static void clear_saved_last_ota(void)
+{
+    s_last_active_ota_id[0] = 0;
+    nvs_handle_t handle = 0;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_erase_key(handle, OTA_NVS_LAST_OTA_KEY);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
+static bool send_ack_once(const char *ota_id, const char *result)
+{
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return true;
+    return device_mqtt_service_report_ota_ack(ota_id, result, esp_app_get_description()->version);
+}
+
+static void flush_pending_ack(bool force)
+{
+    if (!s_pending_ack.ota_id[0]) return;
+    if (!force && now_ms() < s_pending_ack.next_attempt_ms) return;
+    if (send_ack_once(s_pending_ack.ota_id, s_pending_ack.result)) {
+        memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+        return;
+    }
+    if (++s_pending_ack.attempts >= OTA_ACK_RETRY_LIMIT) {
+        ESP_LOGW(TAG, "OTA ack retry exhausted: ota_id=%s result=%s",
+                 s_pending_ack.ota_id, s_pending_ack.result);
+        memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+        return;
+    }
+    s_pending_ack.next_attempt_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+}
+
+static void report_result(const char *ota_id, const char *result)
+{
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return;
+    flush_pending_ack(true);
+    if (send_ack_once(ota_id, result)) return;
+    memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+    snprintf(s_pending_ack.ota_id, sizeof(s_pending_ack.ota_id), "%s", ota_id);
+    snprintf(s_pending_ack.result, sizeof(s_pending_ack.result), "%s", result);
+    s_pending_ack.next_attempt_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+}
+
+static void close_https_ota(void)
+{
+    if (s_https_ota) {
+        esp_https_ota_abort(s_https_ota);
+        s_https_ota = NULL;
+    }
+}
+
 static void clear_offer(ota_offer_t *offer)
 {
     memset(offer, 0, sizeof(*offer));
 }
 
-static void report_result(const char *ota_id, const char *result)
+static void remember_auto_failure(void)
 {
-    if (ota_id && ota_id[0] && strcmp(ota_id, "auto_update") != 0) {
-        device_mqtt_service_report_ota_ack(ota_id, result, esp_app_get_description()->version);
-    }
+    if (!s_active.is_auto_update) return;
+    snprintf(s_auto_failed_version, sizeof(s_auto_failed_version), "%s", s_active.version);
+    snprintf(s_auto_failed_sha256, sizeof(s_auto_failed_sha256), "%s", s_active.sha256);
 }
 
 static void fail_active(const char *result)
 {
-    if (s_handle_open) {
-        esp_ota_abort(s_ota_handle);
-        s_ota_handle = 0;
-        s_handle_open = false;
-    }
-    if (!strcmp(s_active.ota_id, "auto_update")) {
+    close_https_ota();
+    remember_auto_failure();
+    if (s_active.is_auto_update) {
         ESP_LOGE(TAG, "auto_update OTA failed: %s", result);
     }
     report_result(s_active.ota_id, result);
     clear_offer(&s_active);
     clear_offer(&s_pending);
+    s_should_prompt = false;
     s_phase = DEVICE_OTA_IDLE;
 }
 
-static void start_url_refresh(void)
+static esp_err_t ota_http_event_handler(esp_http_client_event_t *evt)
 {
-    if (s_url_retry_available) {
-        s_url_retry_available = false;
-        device_handshake_service_renew_credentials();
-    } else {
-        ESP_LOGE(TAG, "OTA URL refresh retry exhausted");
-        fail_active("failed");
+    if (evt && evt->event_id == HTTP_EVENT_ON_STATUS_CODE && evt->client) {
+        s_http_status = esp_http_client_get_status_code(evt->client);
     }
+    return ESP_OK;
 }
 
-static void start_download(bool url_retry_available)
+static esp_err_t open_https_ota(void)
 {
-    if (s_phase != DEVICE_OTA_IDLE || !s_active.ota_id[0] || !s_active.url[0]) return;
-    s_phase = DEVICE_OTA_DOWNLOADING;
-    s_url_retry_available = url_retry_available;
-    device_ota_policy_clear_deferral(&s_policy);
-    save_deferral();
-    ESP_LOGI(TAG, "OTA download started: version=%s", s_active.version);
-}
-
-static void finish_download(void)
-{
-    if (s_handle_open) {
-        esp_ota_abort(s_ota_handle);
-        s_ota_handle = 0;
-        s_handle_open = false;
-    }
-    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
-    esp_err_t err = target ? esp_ota_get_partition_sha256(target, actual) : ESP_ERR_NOT_FOUND;
-    if (err != ESP_OK || strlen(actual) != 64 || strcasecmp(actual, expected) != 0) {
-        ESP_LOGE(TAG, "OTA sha256 mismatch; rejecting write");
-        fail_active("failed");
-        return;
-    }
-    err = esp_ota_set_boot_partition(target);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "OTA set boot partition failed: %s", esp_err_to_name(err));
-        fail_active("failed");
-        return;
-    }
-    save_last_active_ota(s_active.ota_id);
-    ESP_LOGI(TAG, "OTA write complete; restarting to new firmware");
-    s_phase = DEVICE_OTA_REBOOTING;
-    clear_offer(&s_active);
-    clear_offer(&s_pending);
-    esp_restart();
-}
-
-static bool download_step(void)
-{
+    close_https_ota();
+    s_http_status = 0;
     esp_http_client_config_t http_config = {
         .url = s_active.url,
         .timeout_ms = 30000,
         .buffer_size = 2048,
         .buffer_size_tx = 512,
+        .event_handler = ota_http_event_handler,
+#ifdef DEVICE_PLATFORM_TLS_CA
+        .cert_pem = tls_trust_anchor_ca_pem(),
+#else
+        .crt_bundle_attach = esp_crt_bundle_attach,
+#endif
     };
-    esp_https_ota_config_t ota_config = {
-        .http_config = &http_config,
-    };
-    s_ota_handle = 0;
-    s_handle_open = false;
-    ESP_LOGI(TAG, "HTTPS OTA request: version=%s", s_active.version);
-    esp_err_t err = esp_https_ota_begin(&ota_config, &s_ota_handle);
-    if (err == ESP_ERR_HTTP_BASE) {
-        ESP_LOGW(TAG, "OTA URL invalid/expired; refreshing handshake");
-        start_url_refresh();
-        return false;
-    }
+    esp_https_ota_config_t ota_config = { .http_config = &http_config };
+    esp_err_t err = esp_https_ota_begin(&ota_config, &s_https_ota);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
-        fail_active("failed");
-        return false;
+        s_https_ota = NULL;
+        ESP_LOGW(TAG, "HTTPS OTA begin failed: %s http_status=%d", esp_err_to_name(err), s_http_status);
     }
-    s_handle_open = true;
-    char expected[65], actual[65];
-    snprintf(expected, sizeof(expected), "%s", s_active.sha256);
-    while (true) {
-        err = esp_https_ota_perform(s_ota_handle);
-        if (err != ESP_OK && err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) break;
-        if (err == ESP_OK) break;
-    }
+    return err;
+}
+
+static void start_download(bool url_retry_available)
+{
+    s_phase = DEVICE_OTA_DOWNLOADING;
+    s_url_retry_available = url_retry_available;
+    s_refresh_completed = false;
+    device_ota_policy_clear_deferral(&s_policy);
+    save_deferral();
+    esp_err_t err = open_https_ota();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "OTA perform failed: %s", esp_err_to_name(err));
+        if (s_http_status == 403 && s_url_retry_available) {
+            s_url_retry_available = false;
+            close_https_ota();
+            s_refresh_completed = false;
+            s_refresh_deadline_ms = now_ms() + OTA_REFRESH_TIMEOUT_MS;
+            s_phase = DEVICE_OTA_WAIT_REFRESH;
+            device_handshake_service_refresh();
+            ESP_LOGW(TAG, "OTA URL rejected (403); refreshing handshake once");
+            return;
+        }
         fail_active("failed");
+        return;
+    }
+    ESP_LOGI(TAG, "OTA download started: version=%s", s_active.version);
+}
+
+/* 流式哈希非运行分区中实际写入的镜像字节（与 sha256sum firmware.bin 口径一致），不提交 otadata。 */
+static bool verify_written_sha256(void)
+{
+    int image_len = esp_https_ota_get_image_len_read(s_https_ota);
+    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    if (image_len <= 0 || !target) {
+        ESP_LOGE(TAG, "OTA image length or target partition unavailable: %d", image_len);
         return false;
     }
-    if (!esp_https_ota_is_complete_data_received(s_ota_handle)) {
-        ESP_LOGE(TAG, "OTA truncated download");
-        fail_active("failed");
+    uint8_t *buf = malloc(OTA_SHA_BUF_SIZE);
+    if (!buf) return false;
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    bool ok = mbedtls_sha256_starts(&sha, 0) == 0;
+    int remaining = image_len;
+    size_t offset = 0;
+    while (ok && remaining > 0) {
+        size_t chunk = remaining > OTA_SHA_BUF_SIZE ? OTA_SHA_BUF_SIZE : (size_t)remaining;
+        if (esp_partition_read(target, offset, buf, chunk) != ESP_OK ||
+            mbedtls_sha256_update(&sha, buf, chunk) != 0) {
+            ok = false;
+            break;
+        }
+        offset += chunk;
+        remaining -= (int)chunk;
+    }
+    uint8_t digest[32];
+    if (ok) ok = mbedtls_sha256_finish(&sha, digest) == 0;
+    mbedtls_sha256_free(&sha);
+    free(buf);
+    char hex[65];
+    for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (!ok || strcasecmp(hex, s_active.sha256) != 0) {
+        ESP_LOGE(TAG, "OTA sha256 mismatch; refusing to commit boot partition");
         return false;
     }
-    const esp_partition_t *partition = esp_ota_get_next_update_partition(NULL);
-    if (!partition) {
-        ESP_LOGE(TAG, "No inactive OTA partition");
-        fail_active("failed");
-        return false;
-    }
-    err = esp_ota_get_partition_sha256(partition, actual);
-    if (err != ESP_OK || strlen(actual) != 64 || strcasecmp(actual, expected) != 0) {
-        ESP_LOGE(TAG, "OTA sha256 mismatch; rejecting write");
-        fail_active("failed");
-        return false;
-    }
-    if (esp_https_ota_finish(s_ota_handle) != ESP_OK) {
-        ESP_LOGE(TAG, "OTA finish failed");
-        s_ota_handle = 0;
-        s_handle_open = false;
-        fail_active("failed");
-        return false;
-    }
-    s_ota_handle = 0;
-    s_handle_open = false;
-    memset(actual, 0, sizeof(actual));
-    memset(expected, 0, sizeof(expected));
-    finish_download();
     return true;
+}
+
+static void download_step(void)
+{
+    if (!s_https_ota) {
+        fail_active("failed");
+        return;
+    }
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < OTA_DOWNLOAD_STEPS_PER_POLL; ++i) {
+        err = esp_https_ota_perform(s_https_ota);
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) break;
+    }
+    if (err == ESP_ERR_HTTPS_OTA_IN_PROGRESS) return;
+    if (err != ESP_OK || !esp_https_ota_is_complete_data_received(s_https_ota)) {
+        ESP_LOGE(TAG, "OTA download failed: %s http_status=%d", esp_err_to_name(err), s_http_status);
+        if (s_http_status == 403 && s_url_retry_available) {
+            close_https_ota();
+            s_url_retry_available = false;
+            s_refresh_completed = false;
+            s_refresh_deadline_ms = now_ms() + OTA_REFRESH_TIMEOUT_MS;
+            s_phase = DEVICE_OTA_WAIT_REFRESH;
+            device_handshake_service_refresh();
+            ESP_LOGW(TAG, "OTA URL rejected (403); refreshing handshake once");
+            return;
+        }
+        fail_active("failed");
+        return;
+    }
+    if (!verify_written_sha256()) {
+        fail_active("failed");
+        return;
+    }
+    esp_err_t finish_err = esp_https_ota_finish(s_https_ota);
+    s_https_ota = NULL;
+    if (finish_err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(finish_err));
+        fail_active("failed");
+        return;
+    }
+    save_last_active_ota(s_active.ota_id);
+    ESP_LOGI(TAG, "OTA verified and boot partition updated; restarting");
+    s_phase = DEVICE_OTA_REBOOTING;
+    clear_offer(&s_active);
+    clear_offer(&s_pending);
+    s_should_prompt = false;
+    esp_restart();
+}
+
+esp_err_t device_ota_init(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutexStatic(&s_lock_storage);
+    nvs_handle_t handle = 0;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        size_t len = sizeof(s_policy);
+        if (nvs_get_blob(handle, OTA_NVS_KEY, &s_policy, &len) != ESP_OK || len != sizeof(s_policy)) {
+            memset(&s_policy, 0, sizeof(s_policy));
+        }
+        nvs_close(handle);
+    }
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        size_t id_len = sizeof(s_last_active_ota_id);
+        if (nvs_get_str(handle, OTA_NVS_LAST_OTA_KEY, s_last_active_ota_id, &id_len) != ESP_OK) {
+            s_last_active_ota_id[0] = 0;
+        }
+        nvs_close(handle);
+    }
+    if (!esp_ota_get_running_partition()) {
+        ESP_LOGE(TAG, "Running OTA partition unavailable");
+        return ESP_ERR_NOT_FOUND;
+    }
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        s_health_deadline_ms = now_ms() + OTA_HEALTH_CHECK_TIMEOUT_MS;
+        ESP_LOGI(TAG, "Pending verification after OTA reboot; health check timeout=%lld ms",
+                 (long long)OTA_HEALTH_CHECK_TIMEOUT_MS);
+    }
+#endif
+    return ESP_OK;
+}
+
+static void apply_offer(ota_offer_t *offer)
+{
+    const char *current_version = esp_app_get_description()->version;
+    if (device_ota_policy_refresh(&s_policy, current_version, offer->version, offer->ota_id)) {
+        save_deferral();
+    }
+    if (s_phase == DEVICE_OTA_WAIT_REFRESH && !s_active.is_auto_update &&
+        !strcmp(s_active.ota_id, offer->ota_id)) {
+        snprintf(s_active.url, sizeof(s_active.url), "%s", offer->url);
+        snprintf(s_active.sha256, sizeof(s_active.sha256), "%s", offer->sha256);
+        s_refresh_completed = true;
+    }
+    if (s_active.ota_id[0] && !strcmp(s_active.ota_id, offer->ota_id)) {
+        snprintf(s_active.url, sizeof(s_active.url), "%s", offer->url);
+        snprintf(s_active.sha256, sizeof(s_active.sha256), "%s", offer->sha256);
+        snprintf(s_active.version, sizeof(s_active.version), "%s", offer->version);
+        return;
+    }
+    if (s_pending.ota_id[0] && !strcmp(s_pending.ota_id, offer->ota_id) &&
+        !strcmp(s_pending.version, offer->version) && !strcmp(s_pending.url, offer->url) &&
+        !strcmp(s_pending.sha256, offer->sha256)) {
+        return;
+    }
+    if (s_pending.ota_id[0] && strcmp(s_pending.ota_id, offer->ota_id) != 0) {
+        device_ota_policy_clear_deferral(&s_policy);
+        save_deferral();
+    }
+    save_last_active_ota(offer->ota_id);
+    s_pending = *offer;
+    ESP_LOGI(TAG, "OTA offer queued: version=%s", offer->version);
 }
 
 void device_ota_offer(const char *ota_id, const char *version,
                       const char *url, const char *sha256)
 {
     if (!ota_id || !ota_id[0] || !version || !version[0] || !url || !url[0] ||
-        !sha256 || strlen(sha256) != 64) return;
-    if (s_phase != DEVICE_OTA_IDLE || !device_ota_text_valid(ota_id) ||
-        !device_ota_text_valid(version) || !device_ota_text_valid(url) ||
-        !device_ota_sha256_hex(sha256)) return;
-    if (s_pending.ota_id[0] && strcmp(s_pending.ota_id, ota_id) != 0 &&
-        s_active.ota_id[0] && strcmp(s_active.ota_id, ota_id) == 0) return;
-    if (s_active.ota_id[0] && strcmp(s_active.ota_id, ota_id) == 0)
-        device_ota_refresh_url(ota_id, version, url, sha256);
-    if (s_pending.ota_id[0] && strcmp(s_pending.ota_id, ota_id) == 0)
-        device_ota_refresh_url(ota_id, version, url, sha256);
-    if (s_pending.ota_id[0] && strcmp(s_pending.ota_id, ota_id) != 0) {
-        device_ota_policy_clear_deferral(&s_policy);
-        save_deferral();
+        strncmp(url, "https://", 8) != 0 || !device_ota_text_valid(ota_id) ||
+        !device_ota_text_valid(version) || !device_ota_sha256_hex(sha256)) return;
+    lock_state();
+    if (s_phase != DEVICE_OTA_IDLE && (s_phase != DEVICE_OTA_WAIT_REFRESH ||
+        strcmp(s_active.ota_id, ota_id) != 0)) {
+        unlock_state();
+        return;
     }
-    save_last_active_ota(ota_id);
-    snprintf(s_pending.ota_id, sizeof(s_pending.ota_id), "%s", ota_id);
-    snprintf(s_pending.version, sizeof(s_pending.version), "%s", version);
-    snprintf(s_pending.url, sizeof(s_pending.url), "%s", url);
-    snprintf(s_pending.sha256, sizeof(s_pending.sha256), "%s", sha256);
-    ESP_LOGI(TAG, "OTA offer queued: version=%s", version);
+    ota_offer_t offer = {0};
+    snprintf(offer.ota_id, sizeof(offer.ota_id), "%s", ota_id);
+    snprintf(offer.version, sizeof(offer.version), "%s", version);
+    snprintf(offer.url, sizeof(offer.url), "%s", url);
+    snprintf(offer.sha256, sizeof(offer.sha256), "%s", sha256);
+    apply_offer(&offer);
+    unlock_state();
 }
 
 void device_ota_refresh_url(const char *ota_id, const char *version,
                             const char *url, const char *sha256)
 {
-    if (!device_ota_text_valid(ota_id) || !device_ota_text_valid(version) ||
-        !device_ota_text_valid(url) || !device_ota_sha256_hex(sha256)) return;
-    ota_offer_t *target = NULL;
-    if (s_active.ota_id[0] && !strcmp(s_active.ota_id, ota_id)) target = &s_active;
-    else if (s_pending.ota_id[0] && !strcmp(s_pending.ota_id, ota_id)) target = &s_pending;
-    if (!target) return;
-    if (strcmp(target->ota_id, ota_id) == 0 && target->version[0] &&
-        strcmp(target->version, version) != 0) {
-        device_ota_policy_clear_deferral(&s_policy);
-        save_deferral();
+    device_ota_offer(ota_id, version, url, sha256);
+}
+
+static void poll_health_check(bool call_state_idle, bool wait_wake, bool network_available)
+{
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    if (s_health_deadline_ms) {
+        const device_handshake_response_t *cfg = device_handshake_service_get_configuration();
+        bool healthy = wait_wake && call_state_idle && network_available &&
+            device_handshake_service_is_enabled() && !device_handshake_service_is_blocked() && cfg != NULL;
+        if (healthy) {
+            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+            if (err == ESP_OK) {
+                s_health_deadline_ms = 0;
+                s_just_cancelled_rollback = true;
+                ESP_LOGI(TAG, "OTA health check passed; rollback cancelled");
+            }
+        } else if (now_ms() >= s_health_deadline_ms) {
+            ESP_LOGE(TAG, "OTA health check timeout; rebooting to trigger rollback");
+            esp_restart();
+        }
     }
-    save_last_active_ota(ota_id);
-    snprintf(target->url, sizeof(target->url), "%s", url);
-    snprintf(target->sha256, sizeof(target->sha256), "%s", sha256);
-    snprintf(target->version, sizeof(target->version), "%s", version);
-    ESP_LOGI(TAG, "OTA signed URL refreshed");
+#endif
+    if (s_just_cancelled_rollback && s_last_active_ota_id[0]) {
+        if (send_ack_once(s_last_active_ota_id, "succeeded")) {
+            clear_saved_last_ota();
+            s_just_cancelled_rollback = false;
+        }
+    }
 }
 
 void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_available,
                      bool allow_background_http, bool audio_busy)
 {
-    const char *current_version = esp_app_get_description()->version;
-#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
-    if (s_health_deadline_ms) {
-        if (!wait_wake || !call_state_idle || !network_available) {
-            if (now_ms() >= s_health_deadline_ms) {
-                ESP_LOGE(TAG, "OTA health check timeout; rebooting to trigger rollback");
-                esp_restart();
-            }
-            return;
-        }
-        esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-        if (err == ESP_OK) {
-            s_health_deadline_ms = 0;
-            ESP_LOGI(TAG, "OTA health check passed; rollback cancelled");
-            s_rollback_cancelled = true;
-        } else {
-            ESP_LOGW(TAG, "OTA health check cancel rollback failed: %s", esp_err_to_name(err));
-        }
-    }
-#endif
-    if (s_rollback_cancelled && s_last_active_ota_id[0]) {
-        report_result(s_last_active_ota_id, "succeeded");
-        s_last_active_ota_id[0] = 0;
-        nvs_handle_t handle = 0;
-        if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-            nvs_erase_key(handle, OTA_NVS_LAST_OTA_KEY);
-            nvs_commit(handle);
-            nvs_close(handle);
-        }
-    }
+    lock_state();
+    poll_health_check(call_state_idle, wait_wake, network_available);
+    flush_pending_ack(false);
 
+    if (s_phase == DEVICE_OTA_WAIT_REFRESH) {
+        if (s_refresh_completed) {
+            start_download(false);
+        } else if (now_ms() >= s_refresh_deadline_ms) {
+            ESP_LOGE(TAG, "OTA URL refresh timeout without ota_available");
+            fail_active("failed");
+        }
+        unlock_state();
+        return;
+    }
     if (s_phase == DEVICE_OTA_DOWNLOADING) {
-        if (network_available && allow_background_http && !audio_busy) {
-            download_step();
-        }
+        bool can_read = network_available && (!s_active.is_auto_update || (allow_background_http && !audio_busy));
+        if (can_read) download_step();
+        unlock_state();
         return;
     }
-    if (s_phase == DEVICE_OTA_REBOOTING) return;
-
-    if (!s_pending.ota_id[0] && !s_active.ota_id[0]) {
-        const device_handshake_response_t *response =
-            device_handshake_service_get_configuration();
-        if (response && response->firmware.version[0] &&
-            strcmp(response->firmware.version, current_version) != 0 &&
-            network_available && allow_background_http && !audio_busy) {
-            snprintf(s_active.ota_id, sizeof(s_active.ota_id), "auto_update");
-            snprintf(s_active.version, sizeof(s_active.version), "%s", response->firmware.version);
-            snprintf(s_active.url, sizeof(s_active.url), "%s", response->firmware.url);
-            snprintf(s_active.sha256, sizeof(s_active.sha256), "%s", response->firmware.sha256);
-            start_download(true);
-            download_step();
-        }
+    if (s_phase == DEVICE_OTA_REBOOTING) {
+        unlock_state();
         return;
     }
 
+    const char *current_version = esp_app_get_description()->version;
     if (s_confirm_requested) {
         s_confirm_requested = false;
+        s_defer_requested = false;
         s_should_prompt = false;
         if (s_pending.ota_id[0]) {
             device_ota_policy_clear_deferral(&s_policy);
@@ -399,15 +512,9 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
             s_active = s_pending;
             clear_offer(&s_pending);
             report_result(s_active.ota_id, "accepted");
-            save_last_active_ota(s_active.ota_id);
-            if (network_available && allow_background_http && !audio_busy) {
-                start_download(true);
-                download_step();
-            } else {
-                start_download(true);
-                ESP_LOGI(TAG, "OTA deferred until network/audio idle");
-            }
+            start_download(true);
         }
+        unlock_state();
         return;
     }
     if (s_defer_requested) {
@@ -419,16 +526,32 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
             report_result(s_pending.ota_id, "deferred");
             clear_offer(&s_pending);
         }
+        unlock_state();
         return;
     }
 
-    if (!s_pending.ota_id[0]) return;
-    bool should_prompt = device_ota_policy_should_prompt(
+    if (!s_pending.ota_id[0]) {
+        const device_handshake_response_t *response = device_handshake_service_get_configuration();
+        if (response && response->firmware.version[0] &&
+            strcmp(response->firmware.version, current_version) != 0 &&
+            !(strcmp(s_auto_failed_version, response->firmware.version) == 0 &&
+              strcmp(s_auto_failed_sha256, response->firmware.sha256) == 0) &&
+            network_available && allow_background_http && !audio_busy &&
+            strncmp(response->firmware.url, "https://", 8) == 0 &&
+            device_ota_sha256_hex(response->firmware.sha256)) {
+            memset(&s_active, 0, sizeof(s_active));
+            snprintf(s_active.ota_id, sizeof(s_active.ota_id), "auto_update");
+            snprintf(s_active.version, sizeof(s_active.version), "%s", response->firmware.version);
+            snprintf(s_active.url, sizeof(s_active.url), "%s", response->firmware.url);
+            snprintf(s_active.sha256, sizeof(s_active.sha256), "%s", response->firmware.sha256);
+            s_active.is_auto_update = true;
+            start_download(true);
+        }
+        unlock_state();
+        return;
+    }
+
+    s_should_prompt = device_ota_policy_should_prompt(
         &s_policy, current_version, s_pending.version, s_pending.ota_id, call_state_idle, wait_wake);
-    if (!should_prompt) {
-        s_should_prompt = false;
-        return;
-    }
-    s_should_prompt = true;
+    unlock_state();
 }
-

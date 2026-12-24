@@ -1,5 +1,4 @@
 #include "device_handshake_service.h"
-#include "device_ota.h"
 #include "device_handshake_http.h"
 #include "wifi_service.h"
 
@@ -57,13 +56,12 @@ _Static_assert(DEVICE_HANDSHAKE_CACHE_UNSYNCED_BEFORE_UNIX_MS > 0,
 
 static const char *TAG = "device_handshake";
 #define DEVICE_HANDSHAKE_CACHE_NAMESPACE "device_boot"
-#define DEVICE_HANDSHAKE_CACHE_META_KEY "ws_meta_v5"
+#define DEVICE_HANDSHAKE_CACHE_META_KEY "ws_meta_v4"
 #define DEVICE_HANDSHAKE_CACHE_MQTT_KEY "ws_mqtt_v4"
 #define DEVICE_HANDSHAKE_CACHE_WS_KEY "ws_ws_v4"
 #define DEVICE_HANDSHAKE_CACHE_FW_KEY "ws_fw_v4"
-#define DEVICE_HANDSHAKE_CACHE_OTA_KEY "ws_ota_v4"
 #define DEVICE_HANDSHAKE_CACHE_MAGIC 0x44335753u
-#define DEVICE_HANDSHAKE_CACHE_VERSION 7u
+#define DEVICE_HANDSHAKE_CACHE_VERSION 5u
 #define DEVICE_HANDSHAKE_MAX_CACHE_AGE_MS (13LL * 60LL * 60LL * 1000LL)
 static device_handshake_config_t *s_config;
 static device_handshake_schedule_t s_schedule;
@@ -113,14 +111,7 @@ typedef struct {
 typedef struct {
     char version[65];
     char url[1025];
-    char sha256[65];
 } cached_handshake_fw_blob_t;
-
-typedef struct {
-    char ota_id[65];
-    char version[65];
-    char sha256[65];
-} cached_handshake_ota_blob_t;
 
 static handshake_attempt_t *s_snapshot;
 
@@ -179,7 +170,6 @@ void device_handshake_service_clear_cached_credentials(void)
     nvs_erase_key(handle, DEVICE_HANDSHAKE_CACHE_MQTT_KEY);
     nvs_erase_key(handle, DEVICE_HANDSHAKE_CACHE_WS_KEY);
     nvs_erase_key(handle, DEVICE_HANDSHAKE_CACHE_FW_KEY);
-    nvs_erase_key(handle, DEVICE_HANDSHAKE_CACHE_OTA_KEY);
     nvs_commit(handle);
     nvs_close(handle);
     clear_snapshot();
@@ -215,11 +205,6 @@ static void save_cached_credentials(const handshake_attempt_t *attempt)
     cached_handshake_fw_blob_t fw_blob = {0};
     snprintf(fw_blob.version, sizeof(fw_blob.version), "%s", response->firmware.version);
     snprintf(fw_blob.url, sizeof(fw_blob.url), "%s", response->firmware.url);
-    snprintf(fw_blob.sha256, sizeof(fw_blob.sha256), "%s", response->firmware.sha256);
-    cached_handshake_ota_blob_t ota_blob = {0};
-    snprintf(ota_blob.ota_id, sizeof(ota_blob.ota_id), "%s", response->ota_available.ota_id);
-    snprintf(ota_blob.version, sizeof(ota_blob.version), "%s", response->ota_available.version);
-    snprintf(ota_blob.sha256, sizeof(ota_blob.sha256), "%s", response->ota_available.sha256);
     nvs_handle_t handle = 0;
     esp_err_t err = nvs_open(DEVICE_HANDSHAKE_CACHE_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
@@ -230,7 +215,6 @@ static void save_cached_credentials(const handshake_attempt_t *attempt)
     if (err == ESP_OK) err = nvs_set_blob(handle, DEVICE_HANDSHAKE_CACHE_MQTT_KEY, &mqtt_blob, sizeof(mqtt_blob));
     if (err == ESP_OK) err = nvs_set_blob(handle, DEVICE_HANDSHAKE_CACHE_WS_KEY, &ws_blob, sizeof(ws_blob));
     if (err == ESP_OK) err = nvs_set_blob(handle, DEVICE_HANDSHAKE_CACHE_FW_KEY, &fw_blob, sizeof(fw_blob));
-    if (err == ESP_OK) err = nvs_set_blob(handle, DEVICE_HANDSHAKE_CACHE_OTA_KEY, &ota_blob, sizeof(ota_blob));
     if (err == ESP_OK) {
         esp_err_t commit_err = nvs_commit(handle);
         if (commit_err != ESP_OK) err = commit_err;
@@ -240,8 +224,7 @@ static void save_cached_credentials(const handshake_attempt_t *attempt)
         ESP_LOGI(TAG, "Cached WS/MQTT credentials for cold-start preconnect");
     else
         ESP_LOGW(TAG, "Cache write failed: blob=%u bytes, %s",
-                 (unsigned)(sizeof(blob) + sizeof(mqtt_blob) + sizeof(ws_blob) + sizeof(fw_blob) +
-                            sizeof(ota_blob)),
+                 (unsigned)(sizeof(blob) + sizeof(mqtt_blob) + sizeof(ws_blob) + sizeof(fw_blob)),
                  esp_err_to_name(err));
 }
 
@@ -254,24 +237,21 @@ static bool load_cached_credentials(handshake_attempt_t **attempt_out)
     cached_handshake_mqtt_blob_t mqtt_blob = {0};
     cached_handshake_ws_blob_t ws_blob = {0};
     cached_handshake_fw_blob_t fw_blob = {0};
-    cached_handshake_ota_blob_t ota_blob = {0};
     size_t meta_len = sizeof(blob), mqtt_len = sizeof(mqtt_blob);
-    size_t ws_len = sizeof(ws_blob), fw_len = sizeof(fw_blob), ota_len = sizeof(ota_blob);
+    size_t ws_len = sizeof(ws_blob), fw_len = sizeof(fw_blob);
     esp_err_t err = nvs_get_blob(handle, DEVICE_HANDSHAKE_CACHE_META_KEY, &blob, &meta_len);
     if (err == ESP_OK) err = nvs_get_blob(handle, DEVICE_HANDSHAKE_CACHE_MQTT_KEY, &mqtt_blob, &mqtt_len);
     if (err == ESP_OK) err = nvs_get_blob(handle, DEVICE_HANDSHAKE_CACHE_WS_KEY, &ws_blob, &ws_len);
     if (err == ESP_OK) err = nvs_get_blob(handle, DEVICE_HANDSHAKE_CACHE_FW_KEY, &fw_blob, &fw_len);
-    if (err == ESP_OK) err = nvs_get_blob(handle, DEVICE_HANDSHAKE_CACHE_OTA_KEY, &ota_blob, &ota_len);
     nvs_close(handle);
     if (err != ESP_OK || meta_len != sizeof(blob) || mqtt_len != sizeof(mqtt_blob) ||
-        ws_len != sizeof(ws_blob) || fw_len != sizeof(fw_blob) || ota_len != sizeof(ota_blob)) {
+        ws_len != sizeof(ws_blob) || fw_len != sizeof(fw_blob)) {
         return false;
     }
     handshake_attempt_t *attempt = device_handshake_alloc(sizeof(*attempt));
     if (!attempt) {
         device_handshake_wipe(&mqtt_blob, sizeof(mqtt_blob));
         device_handshake_wipe(&ws_blob, sizeof(ws_blob));
-        device_handshake_wipe(&ota_blob, sizeof(ota_blob));
         return false;
     }
     bool ok = blob.magic == DEVICE_HANDSHAKE_CACHE_MAGIC &&
@@ -298,14 +278,6 @@ static bool load_cached_credentials(handshake_attempt_t **attempt_out)
                  sizeof(attempt->result.response.firmware.version), "%s", fw_blob.version);
         snprintf(attempt->result.response.firmware.url,
                  sizeof(attempt->result.response.firmware.url), "%s", fw_blob.url);
-        snprintf(attempt->result.response.firmware.sha256,
-                 sizeof(attempt->result.response.firmware.sha256), "%s", fw_blob.sha256);
-        snprintf(attempt->result.response.ota_available.ota_id,
-                 sizeof(attempt->result.response.ota_available.ota_id), "%s", ota_blob.ota_id);
-        snprintf(attempt->result.response.ota_available.version,
-                 sizeof(attempt->result.response.ota_available.version), "%s", ota_blob.version);
-        snprintf(attempt->result.response.ota_available.sha256,
-                 sizeof(attempt->result.response.ota_available.sha256), "%s", ota_blob.sha256);
         attempt->acquired_unix_ms = blob.acquired_unix_ms;
         if (blob.acquired_monotonic_ms > 0 && blob.acquired_monotonic_ms <= now_ms()) {
             attempt->acquired_ms = blob.acquired_monotonic_ms;
@@ -703,10 +675,6 @@ void device_handshake_service_poll(bool network_available, bool allow_background
         else if (result->success) {
             clear_snapshot();
             s_snapshot = finished;
-            device_ota_refresh_url(result->response.ota_available.ota_id,
-                                   result->response.ota_available.version,
-                                   result->response.ota_available.url,
-                                   result->response.ota_available.sha256);
             struct timeval tv = {
                 .tv_sec = result->response.server_time_ms / 1000,
                 .tv_usec = (result->response.server_time_ms % 1000) * 1000,

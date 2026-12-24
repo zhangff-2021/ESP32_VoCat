@@ -1002,7 +1002,7 @@ static void main_task(void *arg)
         bool ota_busy = conversation_active || session_requested || cleanup_pending ||
                         provisioning_service_is_active() || reminder_task != NULL;
         device_ota_poll(
-            ota_wait_wake && !ota_busy && ws_service_get_state() != WS_STATE_CONNECTED,
+            ota_wait_wake && !ota_busy,
             ota_wait_wake,
             wifi_service_get_state() == WIFI_STATE_GOT_IP && !provisioning_service_is_active(),
             background_http_allowed(),
@@ -1016,17 +1016,13 @@ static void main_task(void *arg)
             wifi_service_get_state() == WIFI_STATE_GOT_IP && !provisioning_service_is_active(),
             device_handshake_service_mqtt_epoch(), device_handshake_service_get_configuration());
         poll_reminder();
-        if (device_ota_has_pending() && ota_wait_wake && !ota_busy &&
-            wifi_service_get_state() == WIFI_STATE_GOT_IP &&
-            !provisioning_service_is_active()) {
-            const device_handshake_response_t *ota_config =
-                device_handshake_service_get_configuration();
-            if (ota_config && ota_config->ota_available.ota_id[0]) {
-                device_ota_offer(ota_config->ota_available.ota_id,
-                                 ota_config->ota_available.version,
-                                 ota_config->ota_available.url,
-                                 ota_config->ota_available.sha256);
-            }
+        const device_handshake_response_t *ota_config =
+            device_handshake_service_get_configuration();
+        if (ota_config && ota_config->ota_available.ota_id[0]) {
+            device_ota_offer(ota_config->ota_available.ota_id,
+                             ota_config->ota_available.version,
+                             ota_config->ota_available.url,
+                             ota_config->ota_available.sha256);
         }
         poll_conversation();
         save_volume_if_due(now);

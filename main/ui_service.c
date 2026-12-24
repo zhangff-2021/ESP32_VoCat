@@ -236,18 +236,12 @@ static void ui_task(void *arg)
             bool was_provisioning = s_state.provisioning;
             s_state = snapshot;
             if (snapshot.status == UI_STATUS_OTA_UPGRADING) {
-        if (s_page == UI_PAGE_OTA_CONFIRM) {
-            set_page(UI_PAGE_HOME);
-        }
-                s_notice = NULL;
-                s_pending_until_ms = 0;
-                s_menu_sliding = false;
-                set_layer_visible(s_home_layer, true);
-                set_layer_visible(s_menu_layer, false);
-                touch_service_cancel();
+                set_page(UI_PAGE_HOME);
             } else if (snapshot.provisioning) {
                 set_page(UI_PAGE_PROVISION);
-            } else if (was_provisioning || s_page == UI_PAGE_OTA_CONFIRM && snapshot.ota_version[0] == 0) {
+            } else if (snapshot.ota_version[0] != 0 && !snapshot.provisioning) {
+                set_page(UI_PAGE_OTA_CONFIRM);
+            } else if (was_provisioning || s_page == UI_PAGE_OTA_CONFIRM) {
                 set_page(UI_PAGE_HOME);
             }
             s_dirty = true;

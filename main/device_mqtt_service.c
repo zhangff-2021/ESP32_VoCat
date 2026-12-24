@@ -305,6 +305,8 @@ static void consume_result(mqtt_worker_t *w)
     w->active = NULL;
 }
 
+static bool ack_topic_from_publish(const char *publish_topic, char *ack_topic, size_t ack_size);
+
 static void consume_task(mqtt_worker_t *w, char *payload)
 {
     device_mqtt_ota_t ota;
@@ -737,7 +739,7 @@ bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_resu
 {
     if (!s_started || !s_worker || !ota_id || !ota_id[0] || !ota_result || !ota_result[0] ||
         !firmware_version || !firmware_version[0]) return false;
-    if (!s_worker->client || !s_worker->settings.configured) return false;
+    if (!s_worker->client || !s_worker->settings.configured || !s_worker->connected) return false;
     char publish_topic[sizeof(s_worker->settings.config.publish_topic)];
     snprintf(publish_topic, sizeof(publish_topic), "%s", s_worker->settings.config.publish_topic);
     char ack_topic[129];

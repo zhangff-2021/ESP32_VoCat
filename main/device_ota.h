@@ -8,6 +8,7 @@
 typedef enum {
     DEVICE_OTA_IDLE = 0,
     DEVICE_OTA_DOWNLOADING,
+    DEVICE_OTA_WAIT_REFRESH,
     DEVICE_OTA_REBOOTING,
 } device_ota_phase_t;
 
