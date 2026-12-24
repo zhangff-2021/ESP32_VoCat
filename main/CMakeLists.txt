@@ -48,6 +48,8 @@ idf_component_register(
         esp_netif
         esp_http_client
         esp_https_ota
+        bootloader_support
+        app_update
         driver
         freertos
         log

@@ -158,7 +158,7 @@ static bool ota_hex_sha256(const char *value)
     if (!value || strlen(value) != DEVICE_OTA_SHA256_HEX_LEN) return false;
     for (size_t i = 0; i < DEVICE_OTA_SHA256_HEX_LEN; ++i) {
         char c = value[i];
-        bool lower = c >= '0' && c <= '9' || c >= 'a' && c <= 'f';
+        bool lower = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         if (!lower) return false;
     }
     return true;

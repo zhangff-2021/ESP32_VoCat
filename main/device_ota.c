@@ -12,12 +12,12 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
-#include "esp_restart.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "mbedtls/sha256.h"
+#include "psa/crypto.h"
 
 #include <stdio.h>
 #include <strings.h>
@@ -277,15 +277,14 @@ static bool verify_written_sha256(void)
     }
     uint8_t *buf = malloc(OTA_SHA_BUF_SIZE);
     if (!buf) return false;
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    bool ok = mbedtls_sha256_starts(&sha, 0) == 0;
+    psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
+    bool ok = psa_hash_setup(&sha, PSA_ALG_SHA_256) == PSA_SUCCESS;
     int remaining = image_len;
     size_t offset = 0;
     while (ok && remaining > 0) {
         size_t chunk = remaining > OTA_SHA_BUF_SIZE ? OTA_SHA_BUF_SIZE : (size_t)remaining;
         if (esp_partition_read(target, offset, buf, chunk) != ESP_OK ||
-            mbedtls_sha256_update(&sha, buf, chunk) != 0) {
+            psa_hash_update(&sha, buf, chunk) != PSA_SUCCESS) {
             ok = false;
             break;
         }
@@ -293,8 +292,10 @@ static bool verify_written_sha256(void)
         remaining -= (int)chunk;
     }
     uint8_t digest[32];
-    if (ok) ok = mbedtls_sha256_finish(&sha, digest) == 0;
-    mbedtls_sha256_free(&sha);
+    size_t digest_len = 0;
+    if (ok) ok = psa_hash_finish(&sha, digest, sizeof(digest), &digest_len) == PSA_SUCCESS &&
+                 digest_len == sizeof(digest);
+    psa_hash_abort(&sha);
     free(buf);
     char hex[65];
     for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
