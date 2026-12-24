@@ -42,6 +42,7 @@
 #include "cfg_service.h"
 #include "device_handshake_service.h"
 #include "device_mqtt_service.h"
+#include "device_ota.h"
 #include "log_service.h"
 #include "led_service.h"
 #include "audio_out.h"
@@ -719,6 +720,12 @@ static void update_ui_snapshot(int64_t now)
             break;
         }
     }
+    if (device_ota_is_upgrading()) {
+        snapshot.status = UI_STATUS_OTA_UPGRADING;
+    } else if (device_ota_should_prompt()) {
+        snapshot.status = UI_STATUS_WAIT_WAKE;
+        device_ota_current_offer(snapshot.ota_version, sizeof(snapshot.ota_version));
+    }
     ui_service_update(&snapshot);
 }
 
@@ -793,6 +800,9 @@ static void main_task(void *arg)
     esp_err_t handshake_err = device_handshake_service_init();
     if (handshake_err != ESP_OK)
         ESP_LOGW(TAG, "Device HTTP handshake unavailable: %s", esp_err_to_name(handshake_err));
+    esp_err_t ota_err = device_ota_init();
+    if (ota_err != ESP_OK)
+        ESP_LOGW(TAG, "Device OTA unavailable: %s", esp_err_to_name(ota_err));
     esp_err_t mqtt_err = device_mqtt_service_init();
     if (mqtt_err != ESP_OK)
         ESP_LOGW(TAG, "Device MQTT unavailable: %s", esp_err_to_name(mqtt_err));
@@ -892,6 +902,12 @@ static void main_task(void *arg)
             case EV_UI_PROVISION_EXIT:
                 leave_provisioning("touch menu cancelled");
                 break;
+            case EV_UI_OTA_CONFIRM:
+                device_ota_user_confirm();
+                break;
+            case EV_UI_OTA_DEFER:
+                device_ota_user_defer();
+                break;
             case EV_WS_CONNECTED:
                 ESP_LOGI(TAG, "WebSocket transport connected; authenticating");
                 wifi_service_set_net_active(false);
@@ -982,6 +998,15 @@ static void main_task(void *arg)
         device_handshake_service_poll(wifi_service_get_state() == WIFI_STATE_GOT_IP &&
                                       !provisioning_service_is_active(),
                                       background_http_allowed());
+        bool ota_wait_wake = app_state_get() == APP_STATE_WAIT_WAKE;
+        bool ota_busy = conversation_active || session_requested || cleanup_pending ||
+                        provisioning_service_is_active() || reminder_task != NULL;
+        device_ota_poll(
+            ota_wait_wake && !ota_busy && ws_service_get_state() != WS_STATE_CONNECTED,
+            ota_wait_wake,
+            wifi_service_get_state() == WIFI_STATE_GOT_IP && !provisioning_service_is_active(),
+            background_http_allowed(),
+            ota_busy);
         prepare_standby_websocket();
         device_mqtt_service_set_dispatch_allowed(
             wifi_service_get_state() == WIFI_STATE_GOT_IP &&
@@ -991,6 +1016,18 @@ static void main_task(void *arg)
             wifi_service_get_state() == WIFI_STATE_GOT_IP && !provisioning_service_is_active(),
             device_handshake_service_mqtt_epoch(), device_handshake_service_get_configuration());
         poll_reminder();
+        if (device_ota_has_pending() && ota_wait_wake && !ota_busy &&
+            wifi_service_get_state() == WIFI_STATE_GOT_IP &&
+            !provisioning_service_is_active()) {
+            const device_handshake_response_t *ota_config =
+                device_handshake_service_get_configuration();
+            if (ota_config && ota_config->ota_available.ota_id[0]) {
+                device_ota_offer(ota_config->ota_available.ota_id,
+                                 ota_config->ota_available.version,
+                                 ota_config->ota_available.url,
+                                 ota_config->ota_available.sha256);
+            }
+        }
         poll_conversation();
         save_volume_if_due(now);
         save_brightness_if_due(now);

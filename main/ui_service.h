@@ -10,6 +10,7 @@ typedef enum {
     UI_STATUS_WAIT_WAKE, UI_STATUS_CONNECTING, UI_STATUS_LISTENING,
     UI_STATUS_WAIT_REPLY, UI_STATUS_SPEAKING, UI_STATUS_CANCELLING,
     UI_STATUS_PROVISIONING, UI_STATUS_ERROR, UI_STATUS_PRECONNECTING,
+    UI_STATUS_OTA_UPGRADING,
 } ui_status_t;
 typedef struct {
     ui_status_t status;
@@ -18,6 +19,7 @@ typedef struct {
     char ssid[33];
     char ap_ssid[33];
     char provisioning_url[48];
+    char ota_version[33];
 } ui_snapshot_t;
 
 /* 系统初始化末尾调用，硬件失败返回错误，现有语音/BOOT 仍继续运行。

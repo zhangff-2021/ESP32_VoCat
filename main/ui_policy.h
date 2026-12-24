@@ -8,11 +8,14 @@
 typedef enum { UI_GESTURE_NONE, UI_GESTURE_TAP, UI_GESTURE_UP, UI_GESTURE_DOWN } ui_gesture_t;
 typedef struct { bool pressed, swipe_up_reported; int start_x, start_y, last_x, last_y, travel; } ui_touch_policy_t;
 typedef struct { ui_gesture_t gesture; int x, y; } ui_touch_result_t;
-typedef enum { UI_PAGE_HOME, UI_PAGE_SETTINGS, UI_PAGE_CONFIRM, UI_PAGE_PROVISION } ui_page_t;
+typedef enum {
+    UI_PAGE_HOME, UI_PAGE_SETTINGS, UI_PAGE_CONFIRM, UI_PAGE_PROVISION, UI_PAGE_OTA_CONFIRM
+} ui_page_t;
 typedef enum {
     UI_ACTION_NONE, UI_ACTION_TALK, UI_ACTION_VOLUME_DOWN, UI_ACTION_VOLUME_UP,
     UI_ACTION_BRIGHTNESS_DOWN, UI_ACTION_BRIGHTNESS_UP, UI_ACTION_CONFIRM_WIFI,
     UI_ACTION_START_WIFI, UI_ACTION_STOP_WIFI, UI_ACTION_BACK,
+    UI_ACTION_OTA_CONFIRM, UI_ACTION_OTA_DEFER,
 } ui_action_t;
 typedef struct { int x, y, width, height; ui_action_t action; } ui_button_t;
 
@@ -30,6 +33,9 @@ static const ui_button_t ui_confirm_buttons[] = {
     {66, 232, 110, 48, UI_ACTION_BACK}, {184, 232, 110, 48, UI_ACTION_START_WIFI},
 };
 static const ui_button_t ui_provision_buttons[] = {{100, 278, 160, 44, UI_ACTION_STOP_WIFI}};
+static const ui_button_t ui_ota_confirm_buttons[] = {
+    {66, 232, 110, 48, UI_ACTION_OTA_DEFER}, {184, 232, 110, 48, UI_ACTION_OTA_CONFIRM},
+};
 
 static inline int ui_abs(int n) { return n < 0 ? -n : n; }
 static inline void ui_touch_cancel(ui_touch_policy_t *p)
@@ -86,6 +92,8 @@ static inline ui_action_t ui_hit_test(ui_page_t page, int x, int y)
         buttons = ui_confirm_buttons; count = sizeof(ui_confirm_buttons) / sizeof(*buttons);
     } else if (page == UI_PAGE_PROVISION) {
         buttons = ui_provision_buttons; count = sizeof(ui_provision_buttons) / sizeof(*buttons);
+    } else if (page == UI_PAGE_OTA_CONFIRM) {
+        buttons = ui_ota_confirm_buttons; count = sizeof(ui_ota_confirm_buttons) / sizeof(*buttons);
     }
     for (unsigned i = 0; i < count; ++i)
         if (ui_button_contains(&buttons[i], x, y)) return buttons[i].action;

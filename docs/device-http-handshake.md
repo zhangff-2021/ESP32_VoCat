@@ -134,14 +134,19 @@ MAC 只作平台核对硬件的附加信息，不代替 PSK。
 - `mqtt` 六项：endpoint、client_id、username、password、publish_topic、subscribe_topic。
 - `websocket.url`、`websocket.token`、`websocket.expires_in`。
   `expires_in` 必须为 1～4294967295 的整数秒；缺失、字符串、小数、零和溢出均拒绝。
-- `firmware` 为 null 或包含 version/url 的对象；本轮仅保存，无 OTA 动作。
+- `firmware` 为 null 或包含 `version` / `url` / `sha256` 的对象，用于 `auto_update` 自动 OTA升级；
+  设备按与主动推送相同的 HTTPS 双分区、校验和回滚链路执行，但不弹窗。
+- `ota_available` 为 null 或包含 `ota_id` / `version` / `url` / `sha256` 的对象，
+  用于离线设备补发主动推送 OTA升级工单；与 `firmware` 互斥，仍须用户点「确定」才升级。
+  签名 URL 仅在内存中使用，不写入 NVS。
 
 校验 username 等于本设备 ID，两个 topic 属于本设备且符合文档路径，拒绝通配符/其他设备主题。
 保存的仍是平台返回的原始值，不生成密码、client_id 或 topic。响应允许新增未知字段；
 重复 key、控制字符、隐藏 NUL、超过 8 层嵌套、超长和尾随垃圾会被拒绝。
 
 当前字段上限（字节）：server_url 512、PSK 512、device_id/model 64、MQTT endpoint/password 512、
-client_id 256、topic 128、WS URL 1024、WS token 2048、firmware version 64/URL 1024。
+client_id 256、topic 128、WS URL 1024、WS token 2048、firmware version 64/URL 1024、
+firmware/ota_available `sha256` 固定 64 位小写十六进制、OTA `ota_id` 64。
 超限显式失败，不截断凭据；平台若需要更长字段，应同步更新限制和测试。
 
 ## 6. 生命周期、超时和错误恢复

@@ -9,12 +9,24 @@
 #define DEVICE_TASK_ID_MAX 128u
 #define DEVICE_TASK_QUEUE_SIZE 8u
 #define DEVICE_TASK_TICKET_MAX 1024u
+#define DEVICE_OTA_ID_MAX 64u
+#define DEVICE_OTA_VERSION_MAX 64u
+#define DEVICE_OTA_SHA256_HEX_LEN 64u
 
 typedef struct {
     char id[DEVICE_TASK_ID_MAX + 1];
     char join_ticket[DEVICE_TASK_TICKET_MAX + 1];
     char jti[128];
 } device_mqtt_task_t;
+
+typedef struct {
+    char ota_id[DEVICE_OTA_ID_MAX + 1];
+    char version[DEVICE_OTA_VERSION_MAX + 1];
+    char url[1025];
+    char sha256[DEVICE_OTA_SHA256_HEX_LEN + 1];
+} device_mqtt_ota_t;
+
+bool device_mqtt_parse_ota_available(const char *json, size_t length, device_mqtt_ota_t *ota);
 
 bool device_mqtt_parse_task(const char *json, size_t length, device_mqtt_task_t *task);
 /* UTC 时间只校验格式，不用本地时间丢弃迟到任务。 */

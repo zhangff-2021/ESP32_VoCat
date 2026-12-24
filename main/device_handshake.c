@@ -28,6 +28,16 @@ static bool ascii_alnum(unsigned char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
+static bool sha256_hex_valid(const char *value)
+{
+    if (!value || strlen(value) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        char c = value[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 bool device_handshake_id_valid(const char *value)
 {
     if (!value || !value[0] || strlen(value) > 64) return false;
@@ -227,6 +237,7 @@ bool device_handshake_parse_response(const char *json, size_t len, const char *d
     const cJSON *mqtt = cJSON_GetObjectItemCaseSensitive(root, "mqtt");
     const cJSON *ws = cJSON_GetObjectItemCaseSensitive(root, "websocket");
     const cJSON *firmware = cJSON_GetObjectItemCaseSensitive(root, "firmware");
+    const cJSON *ota_available = cJSON_GetObjectItemCaseSensitive(root, "ota_available");
     *reason = "invalid_response_fields";
     if (!device_handshake_id_valid(device_id) || !cJSON_IsObject(mqtt) || !cJSON_IsObject(ws) ||
         !copy_field(root, "server_time", output->server_time, sizeof(output->server_time)) ||
@@ -256,7 +267,24 @@ bool device_handshake_parse_response(const char *json, size_t len, const char *d
     if (!cJSON_IsNull(firmware)) {
         if (!cJSON_IsObject(firmware) || !COPY_FIELD(firmware, "version", firmware.version) ||
             !COPY_FIELD(firmware, "url", firmware.url) ||
+            !COPY_FIELD(firmware, "sha256", firmware.sha256) ||
+            !sha256_hex_valid(output->firmware.sha256) ||
             !url_valid(output->firmware.url, "http://", "https://", true, true, false)) goto done;
+    }
+    *reason = "invalid_ota_available_fields";
+    if (!cJSON_IsNull(ota_available) && ota_available != NULL) {
+        if (!cJSON_IsObject(ota_available) ||
+            !COPY_FIELD(ota_available, "ota_id", ota_available.ota_id) ||
+            !device_handshake_id_valid(output->ota_available.ota_id) ||
+            !COPY_FIELD(ota_available, "version", ota_available.version) ||
+            !COPY_FIELD(ota_available, "url", ota_available.url) ||
+            !COPY_FIELD(ota_available, "sha256", ota_available.sha256) ||
+            !sha256_hex_valid(output->ota_available.sha256) ||
+            !url_valid(output->ota_available.url, "http://", "https://", true, true, false)) goto done;
+    }
+    if (output->ota_available.ota_id[0] && output->firmware.version[0]) {
+        *reason = "firmware_conflicts_with_ota_order";
+        goto done;
     }
 #undef COPY_FIELD
     ok = true;

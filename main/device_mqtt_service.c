@@ -1,5 +1,7 @@
 #include "device_mqtt_service.h"
 #include "device_mqtt_storage.h"
+#include "app_state.h"
+#include "device_ota.h"
 #include "wifi_service.h"
 #include "cJSON.h"
 #include <stdatomic.h>
@@ -305,6 +307,13 @@ static void consume_result(mqtt_worker_t *w)
 
 static void consume_task(mqtt_worker_t *w, char *payload)
 {
+    device_mqtt_ota_t ota;
+    if (device_mqtt_parse_ota_available(payload, strlen(payload), &ota)) {
+        ESP_LOGI(TAG, "OTA available notification: version=%s", ota.version);
+        device_ota_offer(ota.ota_id, ota.version, ota.url, ota.sha256);
+        device_handshake_wipe(&ota, sizeof(ota));
+        return;
+    }
     device_mqtt_task_t *message = device_handshake_alloc(sizeof(*message));
     if (!message || !device_mqtt_parse_task(payload, strlen(payload), message)) {
         ESP_LOGW(TAG, "Invalid task JSON/schema or allocation failed");
@@ -378,6 +387,7 @@ static void publish_status(mqtt_worker_t *w)
     if (!root) { w->next_status = now_ms() + 1000; return; }
     bool ok = cJSON_AddStringToObject(root, "firmware_version", esp_app_get_description()->version) &&
         cJSON_AddStringToObject(root, "board", "esp-vocat-v1.2") &&
+        cJSON_AddStringToObject(root, "call_state", app_state_get() == APP_STATE_WAIT_WAKE ? "idle" : "in_call") &&
         cJSON_AddStringToObject(root, "ip", ip) &&
         cJSON_AddNumberToObject(root, "rssi", wifi_service_get_rssi()) &&
         cJSON_PrintPreallocated(root, payload, sizeof(payload), false);
@@ -686,13 +696,7 @@ void device_mqtt_service_report_inbound_failure(const device_mqtt_delivery_t *ta
                             s_worker->settings.config.publish_topic);
     if (!available) return;
     char ack_topic[129];
-    const char *suffix = strstr(publish_topic, "/status");
-    if (!suffix || (size_t)(suffix - publish_topic) >= sizeof(ack_topic)) return;
-    size_t prefix = (size_t)(suffix - publish_topic);
-    static const char ack_suffix[] = "/ack";
-    if (prefix + sizeof(ack_suffix) > sizeof(ack_topic)) return;
-    memcpy(ack_topic, publish_topic, prefix);
-    memcpy(ack_topic + prefix, ack_suffix, sizeof(ack_suffix));
+    if (!ack_topic_from_publish(publish_topic, ack_topic, sizeof(ack_topic))) return;
 
     cJSON *root = cJSON_CreateObject();
     cJSON *ids = root ? cJSON_CreateArray() : NULL;
@@ -714,4 +718,46 @@ void device_mqtt_service_report_inbound_failure(const device_mqtt_delivery_t *ta
     cJSON_free(json);
     cJSON_Delete(ids);
     cJSON_Delete(root);
+}
+
+static bool ack_topic_from_publish(const char *publish_topic, char *ack_topic, size_t ack_size)
+{
+    const char *suffix = strstr(publish_topic, "/status");
+    if (!suffix || (size_t)(suffix - publish_topic) >= ack_size) return false;
+    size_t prefix = (size_t)(suffix - publish_topic);
+    static const char ack_suffix[] = "/ack";
+    if (prefix + sizeof(ack_suffix) > ack_size) return false;
+    memcpy(ack_topic, publish_topic, prefix);
+    memcpy(ack_topic + prefix, ack_suffix, sizeof(ack_suffix));
+    return true;
+}
+
+bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_result,
+                                        const char *firmware_version)
+{
+    if (!s_started || !s_worker || !ota_id || !ota_id[0] || !ota_result || !ota_result[0] ||
+        !firmware_version || !firmware_version[0]) return false;
+    if (!s_worker->client || !s_worker->settings.configured) return false;
+    char publish_topic[sizeof(s_worker->settings.config.publish_topic)];
+    snprintf(publish_topic, sizeof(publish_topic), "%s", s_worker->settings.config.publish_topic);
+    char ack_topic[129];
+    if (!ack_topic_from_publish(publish_topic, ack_topic, sizeof(ack_topic))) return false;
+    cJSON *root = cJSON_CreateObject();
+    bool ok = root &&
+        cJSON_AddStringToObject(root, "ota_id", ota_id) &&
+        cJSON_AddStringToObject(root, "ota_result", ota_result) &&
+        cJSON_AddStringToObject(root, "firmware_version", firmware_version);
+    char *json = ok ? cJSON_PrintUnformatted(root) : NULL;
+    int msg_id = -1;
+    if (json && strlen(json) < 768) {
+        msg_id = esp_mqtt_client_enqueue(s_worker->client, ack_topic, json, 0, 1, 0, true);
+    }
+    if (msg_id >= 0) {
+        ESP_LOGI(TAG, "OTA ack queued: ota_result=%s msg_id=%d", ota_result, msg_id);
+    } else {
+        ESP_LOGW(TAG, "OTA ack failed: ota_result=%s", ota_result);
+    }
+    cJSON_free(json);
+    cJSON_Delete(root);
+    return msg_id >= 0;
 }

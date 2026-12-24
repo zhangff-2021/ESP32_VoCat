@@ -74,6 +74,7 @@ static const char *status_text(ui_status_t status)
     case UI_STATUS_SPEAKING:
     case UI_STATUS_CANCELLING: return NULL; /* 常规会话状态由表情动画表示。 */
     case UI_STATUS_PROVISIONING: return "设备配网";
+    case UI_STATUS_OTA_UPGRADING: return "正在升级";
     default: return "连接异常";
     }
 }
@@ -144,6 +145,16 @@ static void render(void)
         item(5, 35, 237, 290, 28, s_state.provisioning_url, false);
         button(6, &ui_provision_buttons[0], s_notice ? s_notice : "退出配网");
         break;
+    case UI_PAGE_OTA_CONFIRM: {
+        char ota_text[128];
+        snprintf(ota_text, sizeof(ota_text), "发现新版本 %s\n是否升级？",
+                 s_state.ota_version[0] ? s_state.ota_version : "可用版本");
+        item(0, 70, 46, 220, 36, "OTA升级提示", false);
+        item(1, 35, 120, 290, 76, ota_text, false);
+        button(2, &ui_ota_confirm_buttons[0], "稍后");
+        button(3, &ui_ota_confirm_buttons[1], "确定");
+        break;
+    }
     }
     /* 滑入时保留原表情作背景；滑出前恢复首页，随后冻结到过渡结束。 */
     if (!s_menu_sliding) ui_face_update(s_state.status, s_page == UI_PAGE_HOME, now_ms());
@@ -172,6 +183,7 @@ static void set_page(ui_page_t page)
         lv_obj_set_y(s_menu_layer, 0);
         set_layer_visible(s_home_layer, page == UI_PAGE_HOME);
         set_layer_visible(s_menu_layer, page != UI_PAGE_HOME);
+        if (page == UI_PAGE_OTA_CONFIRM) touch_service_cancel();
     }
 }
 
@@ -208,6 +220,8 @@ static void handle_touch(ui_touch_result_t touch)
     case UI_ACTION_CONFIRM_WIFI: set_page(UI_PAGE_CONFIRM); break;
     case UI_ACTION_START_WIFI: post_action(EV_UI_PROVISION, true); break;
     case UI_ACTION_STOP_WIFI: post_action(EV_UI_PROVISION_EXIT, true); break;
+    case UI_ACTION_OTA_CONFIRM: post_action(EV_UI_OTA_CONFIRM, false); break;
+    case UI_ACTION_OTA_DEFER: post_action(EV_UI_OTA_DEFER, false); break;
     case UI_ACTION_BACK: set_page(s_page == UI_PAGE_CONFIRM ? UI_PAGE_SETTINGS : UI_PAGE_HOME); break;
     default: break;
     }
@@ -221,8 +235,21 @@ static void ui_task(void *arg)
         if (xQueueReceive(s_updates, &snapshot, 0) == pdTRUE && memcmp(&s_state, &snapshot, sizeof(snapshot))) {
             bool was_provisioning = s_state.provisioning;
             s_state = snapshot;
-            if (snapshot.provisioning) set_page(UI_PAGE_PROVISION);
-            else if (was_provisioning) set_page(UI_PAGE_HOME);
+            if (snapshot.status == UI_STATUS_OTA_UPGRADING) {
+        if (s_page == UI_PAGE_OTA_CONFIRM) {
+            set_page(UI_PAGE_HOME);
+        }
+                s_notice = NULL;
+                s_pending_until_ms = 0;
+                s_menu_sliding = false;
+                set_layer_visible(s_home_layer, true);
+                set_layer_visible(s_menu_layer, false);
+                touch_service_cancel();
+            } else if (snapshot.provisioning) {
+                set_page(UI_PAGE_PROVISION);
+            } else if (was_provisioning || s_page == UI_PAGE_OTA_CONFIRM && snapshot.ota_version[0] == 0) {
+                set_page(UI_PAGE_HOME);
+            }
             s_dirty = true;
         }
         if (s_pending_until_ms && now_ms() >= s_pending_until_ms) {

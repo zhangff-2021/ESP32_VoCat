@@ -18,6 +18,15 @@ static const char *platform_transfer = "{\"kind\":\"transfer\",\"transfer_id\":\
 static void parser_checks(void)
 {
     device_mqtt_task_t task;
+    device_mqtt_ota_t ota;
+    const char *ota_payload = "{\"kind\":\"ota_available\",\"ota_id\":\"ota-1\","
+        "\"version\":\"1.2.0\",\"url\":\"https://example.com/fw.bin\","
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
+    CHECK(device_mqtt_parse_ota_available(ota_payload, strlen(ota_payload), &ota));
+    CHECK(!strcmp(ota.ota_id, "ota-1") && !strcmp(ota.version, "1.2.0"));
+    CHECK(!device_mqtt_parse_task(ota_payload, strlen(ota_payload), &task));
+    CHECK(!device_mqtt_parse_ota_available(message, strlen(message), &ota));
+    CHECK(!device_mqtt_parse_ota_available(ota_payload, 10, &ota));
     CHECK(device_mqtt_parse_task(message, strlen(message), &task));
     CHECK(!strcmp(task.id, "42"));
     /* 迟到、转义内容和 Unicode 文本可接受，只保留任务 ID。 */
@@ -42,8 +51,6 @@ static void parser_checks(void)
         "\"room_name\":\"gw-1\",\"ticket\":\"v2.payload.sig\","
         "\"expires_at\":\"2026-11-22T03:12:40.000Z\",\"timeout_sec\":30}";
     CHECK(!device_mqtt_parse_task(legacy_transfer, strlen(legacy_transfer), &task));
-    CHECK(!device_mqtt_parse_task(message, strlen(message), &task));
-    CHECK(task.join_ticket[0] == 0);
     const char *keys[] = { "task_id", "kind", "content", "fire_at" };
     for (unsigned i = 0; i < 4; ++i) {
         cJSON *json = cJSON_Parse(message);

@@ -30,6 +30,7 @@ idf_component_register(
         "device_mqtt_protocol.c"
         "device_mqtt_storage.c"
         "device_mqtt_service.c"
+        "device_ota.c"
         "log_service.c"
         "provisioning_service.c"
         "tls_trust_anchor.c"

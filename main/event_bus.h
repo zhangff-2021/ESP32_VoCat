@@ -69,6 +69,8 @@ typedef enum {
     EV_UI_BRIGHTNESS_UP     = 67,
     EV_UI_PROVISION         = 68,
     EV_UI_PROVISION_EXIT    = 69,
+    EV_UI_OTA_CONFIRM       = 70,
+    EV_UI_OTA_DEFER         = 71,
 } app_event_id_t;
 
 #define EV_SYSTEM_WIFI_DISCONNECTED EV_WIFI_DISCONNECTED

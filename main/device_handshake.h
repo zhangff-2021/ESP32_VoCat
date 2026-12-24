@@ -33,7 +33,10 @@ typedef struct {
         char url[PROTO_WS_URL_MAX + 1], token[PROTO_AUTH_TOKEN_MAX + 1];
         uint32_t expires_in; /* 平台返回的剩余秒数；不得自行猜测默认 TTL。 */
     } websocket;
-    struct { char version[65], url[1025]; } firmware; /* null 时两项为空。 */
+    struct { char version[65], url[1025], sha256[65]; } firmware; /* null 时三项为空。 */
+    struct {
+        char ota_id[65], version[65], url[1025], sha256[65];
+    } ota_available; /* 主动推送待确认；null 时全部为空。 */
 } device_handshake_response_t;
 
 /* 大对象在设备上使用 PSRAM；主机测试使用普通堆。wipe 不会被优化掉。 */

@@ -148,6 +148,58 @@ bool device_mqtt_parse_task(const char *json, size_t length, device_mqtt_task_t 
     return ok;
 }
 
+static bool ota_text_valid(const char *value, size_t limit)
+{
+    return value && *value && strlen(value) <= limit;
+}
+
+static bool ota_hex_sha256(const char *value)
+{
+    if (!value || strlen(value) != DEVICE_OTA_SHA256_HEX_LEN) return false;
+    for (size_t i = 0; i < DEVICE_OTA_SHA256_HEX_LEN; ++i) {
+        char c = value[i];
+        bool lower = c >= '0' && c <= '9' || c >= 'a' && c <= 'f';
+        if (!lower) return false;
+    }
+    return true;
+}
+
+bool device_mqtt_parse_ota_available(const char *json, size_t length, device_mqtt_ota_t *ota)
+{
+    if (!json || !ota || !length || length > DEVICE_TASK_PAYLOAD_MAX) return false;
+    memset(ota, 0, sizeof(*ota));
+    const char *end = NULL;
+    cJSON *root = cJSON_ParseWithLengthOpts(json, length, &end, false);
+    if (!root) return false;
+    while (end < json + length && strchr(" \t\r\n", *end)) ++end;
+    bool ok = end == json + length && cJSON_IsObject(root);
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
+    const cJSON *ota_id = cJSON_GetObjectItemCaseSensitive(root, "ota_id");
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+    const cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
+    const cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+    for (const cJSON *field = root->child; ok && field; field = field->next) {
+        if (!cJSON_IsString(field)) { ok = false; break; }
+        for (const cJSON *other = field->next; other; other = other->next)
+            if (!strcmp(field->string, other->string)) ok = false;
+    }
+    if (ok) ok = cJSON_IsString(kind) && !strcmp(kind->valuestring, "ota_available") &&
+                cJSON_IsString(ota_id) && device_handshake_id_valid(ota_id->valuestring) &&
+                cJSON_IsString(version) && ota_text_valid(version->valuestring, DEVICE_OTA_VERSION_MAX) &&
+                cJSON_IsString(url) && ota_text_valid(url->valuestring, sizeof(ota->url) - 1) &&
+                !strpbrk(url->valuestring, " \t\r\n") &&
+                cJSON_IsString(sha256) && ota_hex_sha256(sha256->valuestring);
+    if (ok) {
+        strcpy(ota->ota_id, ota_id->valuestring);
+        strcpy(ota->version, version->valuestring);
+        strcpy(ota->url, url->valuestring);
+        strcpy(ota->sha256, sha256->valuestring);
+    }
+    cJSON_Delete(root);
+    if (!ok) memset(ota, 0, sizeof(*ota));
+    return ok;
+}
+
 device_mqtt_fragment_result_t device_mqtt_assemble(device_mqtt_assembly_t *s,
     bool allowed, size_t total, size_t offset, const char *data, size_t length)
 {

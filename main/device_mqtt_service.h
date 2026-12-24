@@ -32,5 +32,8 @@ void device_mqtt_service_release_tasks(device_mqtt_delivery_t *tasks, bool handl
 /* 设备侧无法服务本次 MQTT 入站呼叫：在 ACK 主题回报失败原因。 */
 void device_mqtt_service_report_inbound_failure(const device_mqtt_delivery_t *tasks,
                                                 const char *reason, bool retryable);
+/* 主任务调用：通过已连接 MQTT 回报 OTA升级结果（仅发 /ack，无 task_ids）。 */
+bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_result,
+                                        const char *firmware_version);
 bool device_mqtt_service_voice_enabled(void);
 #endif

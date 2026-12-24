@@ -21,6 +21,8 @@ static const char *RESPONSE_JSON =
     "\"subscribe_topic\":\"devices/dev-001/task\"},"
     "\"websocket\":{\"url\":\"wss://gateway.example.com/v1/realtime\","
     "\"token\":\"test-only-token\",\"expires_in\":3600}}";
+static const char *SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static const char *BAD_SHA256 = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
 
 static bool parse_config(const char *json, device_handshake_config_t *config)
 {
@@ -98,6 +100,77 @@ static void config_checks(void)
     memset(large, ' ', sizeof(large)); memcpy(large, "{\"enabled\":false}", 17);
     CHECK(device_handshake_parse_config(large, DEVICE_HANDSHAKE_CONFIG_MAX, &config, &reason));
     CHECK(!device_handshake_parse_config(large, DEVICE_HANDSHAKE_CONFIG_MAX + 1, &config, &reason));
+}
+
+static void ota_response_checks(void)
+{
+    device_handshake_response_t response;
+    const char *reason = NULL;
+    CHECK(device_handshake_parse_response(RESPONSE_JSON, strlen(RESPONSE_JSON),
+                                          "dev-001", &response, &reason));
+    CHECK(response.firmware.version[0] == 0 && response.ota_available.ota_id[0] == 0);
+
+    char json[2048];
+    snprintf(json, sizeof(json),
+        "{\"server_time\":\"2026-11-03T02:00:00.000Z\","
+        "\"firmware\":null,"
+        "\"ota_available\":{\"ota_id\":\"ota-1\",\"version\":\"1.2.0\","
+        "\"url\":\"https://example.com/fw.bin\",\"sha256\":\"%s\"},"
+        "\"mqtt\":{\"endpoint\":\"mqtts://10.0.0.10:8883\","
+        "\"client_id\":\"GID_esp32s3@@@dev-001@@@dev-001\",\"username\":\"dev-001\","
+        "\"password\":\"server-derived-secret\",\"publish_topic\":\"devices/dev-001/status\","
+        "\"subscribe_topic\":\"devices/dev-001/task\"},"
+        "\"websocket\":{\"url\":\"wss://gateway.example.com/v1/realtime\","
+        "\"token\":\"test-only-token\",\"expires_in\":3600}}", SHA256);
+    CHECK(device_handshake_parse_response(json, strlen(json), "dev-001", &response, &reason));
+    CHECK(!strcmp(response.ota_available.ota_id, "ota-1"));
+    CHECK(!strcmp(response.ota_available.version, "1.2.0"));
+    CHECK(!strcmp(response.ota_available.sha256, SHA256));
+    CHECK(response.firmware.version[0] == 0);
+
+    snprintf(json, sizeof(json),
+        "{\"server_time\":\"2026-11-03T02:00:00.000Z\","
+        "\"firmware\":{\"version\":\"1.3.0\",\"url\":\"https://example.com/fw.bin\","
+        "\"sha256\":\"%s\"},"
+        "\"ota_available\":{\"ota_id\":\"ota-1\",\"version\":\"1.2.0\","
+        "\"url\":\"https://example.com/fw.bin\",\"sha256\":\"%s\"},"
+        "\"mqtt\":{\"endpoint\":\"mqtts://10.0.0.10:8883\","
+        "\"client_id\":\"GID_esp32s3@@@dev-001@@@dev-001\",\"username\":\"dev-001\","
+        "\"password\":\"server-derived-secret\",\"publish_topic\":\"devices/dev-001/status\","
+        "\"subscribe_topic\":\"devices/dev-001/task\"},"
+        "\"websocket\":{\"url\":\"wss://gateway.example.com/v1/realtime\","
+        "\"token\":\"test-only-token\",\"expires_in\":3600}}", SHA256, SHA256);
+    CHECK(!device_handshake_parse_response(json, strlen(json), "dev-001", &response, &reason));
+    CHECK(!strcmp(reason, "firmware_conflicts_with_ota_order"));
+
+    snprintf(json, sizeof(json),
+        "{\"server_time\":\"2026-11-03T02:00:00.000Z\","
+        "\"firmware\":{\"version\":\"1.3.0\",\"url\":\"https://example.com/fw.bin\","
+        "\"sha256\":\"%s\"},"
+        "\"ota_available\":null,"
+        "\"mqtt\":{\"endpoint\":\"mqtts://10.0.0.10:8883\","
+        "\"client_id\":\"GID_esp32s3@@@dev-001@@@dev-001\",\"username\":\"dev-001\","
+        "\"password\":\"server-derived-secret\",\"publish_topic\":\"devices/dev-001/status\","
+        "\"subscribe_topic\":\"devices/dev-001/task\"},"
+        "\"websocket\":{\"url\":\"wss://gateway.example.com/v1/realtime\","
+        "\"token\":\"test-only-token\",\"expires_in\":3600}}", SHA256);
+    CHECK(device_handshake_parse_response(json, strlen(json), "dev-001", &response, &reason));
+    CHECK(!strcmp(response.firmware.version, "1.3.0"));
+    CHECK(!strcmp(response.firmware.sha256, SHA256));
+
+    snprintf(json, sizeof(json),
+        "{\"server_time\":\"2026-11-03T02:00:00.000Z\","
+        "\"firmware\":null,"
+        "\"ota_available\":{\"ota_id\":\"ota-1\",\"version\":\"1.2.0\","
+        "\"url\":\"https://example.com/fw.bin\",\"sha256\":\"%s\"},"
+        "\"mqtt\":{\"endpoint\":\"mqtts://10.0.0.10:8883\","
+        "\"client_id\":\"GID_esp32s3@@@dev-001@@@dev-001\",\"username\":\"dev-001\","
+        "\"password\":\"server-derived-secret\",\"publish_topic\":\"devices/dev-001/status\","
+        "\"subscribe_topic\":\"devices/dev-001/task\"},"
+        "\"websocket\":{\"url\":\"wss://gateway.example.com/v1/realtime\","
+        "\"token\":\"test-only-token\",\"expires_in\":3600}}", BAD_SHA256);
+    CHECK(!device_handshake_parse_response(json, strlen(json), "dev-001", &response, &reason));
+    CHECK(!strcmp(reason, "invalid_ota_available_fields"));
 }
 
 static void time_checks(void)
@@ -183,6 +256,7 @@ static void response_checks(void)
     cJSON *firmware = cJSON_AddObjectToObject(root, "firmware");
     cJSON_AddStringToObject(firmware, "version", "2.0");
     cJSON_AddStringToObject(firmware, "url", "https://download.example.com/app.bin");
+    cJSON_AddStringToObject(firmware, "sha256", SHA256);
     cJSON_AddStringToObject(root, "future_optional_field", "ignored");
     char *json = cJSON_PrintUnformatted(root);
     CHECK(parse_response(json, "dev-001", &response));
@@ -405,7 +479,8 @@ static void http_checks(void)
 
 int main(void)
 {
-    config_checks(); time_checks(); response_checks(); schedule_checks(); token_checks(); http_checks();
+    config_checks(); time_checks(); ota_response_checks(); response_checks();
+    schedule_checks(); token_checks(); http_checks();
     printf("device_handshake: %u checks passed\n", checks);
     return 0;
 }
