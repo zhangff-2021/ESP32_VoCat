@@ -1,5 +1,6 @@
 #ifndef UI_SERVICE_H
 #define UI_SERVICE_H
+#include "device_ota_policy.h"
 #include "esp_err.h"
 #include <stdbool.h>
 
@@ -19,7 +20,7 @@ typedef struct {
     char ssid[33];
     char ap_ssid[33];
     char provisioning_url[48];
-    char ota_version[33];
+    char ota_version[DEVICE_OTA_MAX_VERSION + 1];
 } ui_snapshot_t;
 
 /* 系统初始化末尾调用，硬件失败返回错误，现有语音/BOOT 仍继续运行。

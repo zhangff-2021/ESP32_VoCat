@@ -1,6 +1,7 @@
 #ifndef DEVICE_MQTT_SERVICE_H
 #define DEVICE_MQTT_SERVICE_H
 #include "device_handshake.h"
+#include "device_ota_policy.h"
 #include "device_mqtt_protocol.h"
 #include "esp_err.h"
 
@@ -32,8 +33,14 @@ void device_mqtt_service_release_tasks(device_mqtt_delivery_t *tasks, bool handl
 /* 设备侧无法服务本次 MQTT 入站呼叫：在 ACK 主题回报失败原因。 */
 void device_mqtt_service_report_inbound_failure(const device_mqtt_delivery_t *tasks,
                                                 const char *reason, bool retryable);
+/* 主任务调用：上报非工单类 auto_update 自动升级失败（审计日志，不落 device_ota_order）。 */
+void device_mqtt_service_report_auto_update_failure(const char *firmware_version);
 /* 主任务调用：通过已连接 MQTT 回报 OTA升级结果（仅发 /ack，无 task_ids）。 */
 bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_result,
                                         const char *firmware_version);
+/* 主任务查询：最近一次入队的 OTA ACK msg_id（未入队返回 -1）。 */
+int device_mqtt_service_current_ota_ack_msg_id(void);
+/* 主任务查询：等待中的 OTA ACK 是否已收到 QoS1 PUBACK（true 表示已确认或无需等待）。 */
+bool device_mqtt_service_ota_ack_pubacked(int msg_id);
 bool device_mqtt_service_voice_enabled(void);
 #endif

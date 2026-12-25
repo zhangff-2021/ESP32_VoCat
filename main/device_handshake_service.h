@@ -20,6 +20,10 @@ esp_err_t device_handshake_service_refresh(void);
  * 新建语音连接必须先调用 prepare_websocket 检查结构/身份，并由 WS 服务复制凭据。 */
 const device_handshake_response_t *device_handshake_service_get_configuration(void);
 
+/* 本次启动后是否完成过一次真实在线 HTTP 握手（不含 NVS 缓存快照）。
+ * 供 OTA升级回滚健康检查使用，避免缓存凭据冒充联网成功。 */
+bool device_handshake_service_has_online_handshake(void);
+
 /* 冷启动快速路径：用上次成功握手缓存的 WS/MQTT 配置先建连，不等待 HTTPS。
  * 缓存只做结构和设备身份校验，token 剩余时间只用于日志/后台刷新；
  * 永久错误或鉴权拒绝后必须调用 clear。 */

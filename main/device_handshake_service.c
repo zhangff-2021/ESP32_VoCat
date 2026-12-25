@@ -77,6 +77,7 @@ static atomic_uint s_network_epoch, s_cancel_generation;
 static unsigned s_seen_epoch;
 static unsigned s_mqtt_epoch;
 static int64_t s_last_online_ms;
+static bool s_online_handshake_seen;
 
 typedef struct {
     unsigned network_epoch;
@@ -500,6 +501,7 @@ esp_err_t device_handshake_service_refresh(void)
     atomic_store(&s_cancel_generation, s_schedule.generation);
     if (cached) release_attempt(cached);
     else clear_snapshot();
+    s_online_handshake_seen = false;
     if (!s_config) s_config = device_handshake_alloc(sizeof(*s_config));
     if (!s_config) { s_schedule.blocked = true; return ESP_ERR_NO_MEM; }
     device_handshake_wipe(s_config, sizeof(*s_config));
@@ -563,6 +565,7 @@ const device_handshake_response_t *device_handshake_service_get_configuration(vo
 }
 
 bool device_handshake_service_is_enabled(void) { return !s_disabled; }
+bool device_handshake_service_has_online_handshake(void) { return s_online_handshake_seen; }
 bool device_handshake_service_is_blocked(void) { return !s_initialized || s_schedule.blocked; }
 unsigned device_handshake_service_mqtt_epoch(void) { return s_mqtt_epoch; }
 
@@ -675,6 +678,7 @@ void device_handshake_service_poll(bool network_available, bool allow_background
         else if (result->success) {
             clear_snapshot();
             s_snapshot = finished;
+            s_online_handshake_seen = true;
             struct timeval tv = {
                 .tv_sec = result->response.server_time_ms / 1000,
                 .tv_usec = (result->response.server_time_ms % 1000) * 1000,

@@ -27,6 +27,8 @@ static const char *TAG = "device_ota";
 #define OTA_NVS_NAMESPACE "device_ota"
 #define OTA_NVS_KEY "deferral_v1"
 #define OTA_NVS_LAST_OTA_KEY "last_ota_v1"
+#define OTA_NVS_PENDING_ACK_KEY "pending_ack_v1"
+#define OTA_AUTO_UPDATE_OTA_ID "auto_update"
 #define OTA_HEALTH_CHECK_TIMEOUT_MS 180000LL
 #define OTA_REFRESH_TIMEOUT_MS 60000LL
 #define OTA_ACK_RETRY_INTERVAL_MS 5000LL
@@ -45,6 +47,7 @@ typedef struct {
 typedef struct {
     char ota_id[DEVICE_OTA_MAX_ID + 1];
     char result[16];
+    int msg_id;
     int attempts;
     int64_t next_attempt_ms;
 } pending_ack_t;
@@ -63,6 +66,9 @@ static char s_auto_failed_version[DEVICE_OTA_MAX_VERSION + 1];
 static char s_auto_failed_sha256[65];
 static int64_t s_health_deadline_ms;
 static bool s_just_cancelled_rollback;
+static int s_succeeded_ack_msg_id;
+static int64_t s_succeeded_ack_next_ms;
+static int s_last_ota_msg_id;
 static esp_https_ota_handle_t s_https_ota;
 static volatile int s_http_status;
 static SemaphoreHandle_t s_lock;
@@ -118,7 +124,7 @@ static void save_deferral(void)
 
 static void save_last_active_ota(const char *ota_id)
 {
-    if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return;
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, OTA_AUTO_UPDATE_OTA_ID)) return;
     if (!strcmp(s_last_active_ota_id, ota_id)) return;
     snprintf(s_last_active_ota_id, sizeof(s_last_active_ota_id), "%s", ota_id);
     nvs_handle_t handle = 0;
@@ -132,18 +138,74 @@ static void save_last_active_ota(const char *ota_id)
 static void clear_saved_last_ota(void)
 {
     s_last_active_ota_id[0] = 0;
+    memset(&s_pending_ack, 0, sizeof(s_pending_ack));
     nvs_handle_t handle = 0;
     if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
         nvs_erase_key(handle, OTA_NVS_LAST_OTA_KEY);
+        nvs_erase_key(handle, OTA_NVS_PENDING_ACK_KEY);
         nvs_commit(handle);
         nvs_close(handle);
     }
 }
 
+static void save_pending_ack(const char *ota_id, const char *result)
+{
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, OTA_AUTO_UPDATE_OTA_ID)) return;
+    nvs_handle_t handle = 0;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
+    char encoded[DEVICE_OTA_MAX_ID + 32];
+    snprintf(encoded, sizeof(encoded), "%s|%s", result, ota_id);
+    esp_err_t err = nvs_set_str(handle, OTA_NVS_PENDING_ACK_KEY, encoded);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Pending OTA ack save failed: %s", esp_err_to_name(err));
+}
+
+static void load_pending_ack(void)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return;
+    char encoded[DEVICE_OTA_MAX_ID + 32];
+    size_t encoded_len = sizeof(encoded);
+    esp_err_t err = nvs_get_str(handle, OTA_NVS_PENDING_ACK_KEY, encoded, &encoded_len);
+    nvs_close(handle);
+    char *separator = err == ESP_OK ? strchr(encoded, '|') : NULL;
+    if (separator && separator != encoded && separator[1] &&
+        s_last_active_ota_id[0] &&
+        strcmp(separator + 1, s_last_active_ota_id) == 0) {
+        snprintf(s_pending_ack.result, sizeof(s_pending_ack.result), "%.*s",
+                 (int)(separator - encoded), encoded);
+        snprintf(s_pending_ack.ota_id, sizeof(s_pending_ack.ota_id), "%s", separator + 1);
+        s_pending_ack.next_attempt_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+    } else {
+        memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+    }
+}
+
 static bool send_ack_once(const char *ota_id, const char *result)
 {
-    if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return true;
-    return device_mqtt_service_report_ota_ack(ota_id, result, esp_app_get_description()->version);
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, OTA_AUTO_UPDATE_OTA_ID)) return false;
+    if (!device_mqtt_service_report_ota_ack(ota_id, result, esp_app_get_description()->version)) return false;
+    s_last_ota_msg_id = device_mqtt_service_current_ota_ack_msg_id();
+    save_pending_ack(ota_id, result);
+    return true;
+}
+
+static void poll_succeeded_ack_locked(void)
+{
+    if (!s_succeeded_ack_next_ms) return;
+    if (device_mqtt_service_ota_ack_pubacked(s_succeeded_ack_msg_id)) {
+        s_succeeded_ack_next_ms = 0;
+        s_succeeded_ack_msg_id = -1;
+        clear_saved_last_ota();
+        ESP_LOGI(TAG, "OTA succeeded ack confirmed by broker PUBACK");
+        return;
+    }
+    if (s_pending_ack.ota_id[0] || now_ms() < s_succeeded_ack_next_ms) return;
+    if (send_ack_once(s_last_active_ota_id, "succeeded")) {
+        s_succeeded_ack_msg_id = s_last_ota_msg_id;
+        s_succeeded_ack_next_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+    }
 }
 
 static void flush_pending_ack(bool force)
@@ -151,6 +213,9 @@ static void flush_pending_ack(bool force)
     if (!s_pending_ack.ota_id[0]) return;
     if (!force && now_ms() < s_pending_ack.next_attempt_ms) return;
     if (send_ack_once(s_pending_ack.ota_id, s_pending_ack.result)) {
+        if (!strcmp(s_pending_ack.result, "succeeded")) {
+            s_succeeded_ack_msg_id = s_last_ota_msg_id;
+        }
         memset(&s_pending_ack, 0, sizeof(s_pending_ack));
         return;
     }
@@ -165,9 +230,16 @@ static void flush_pending_ack(bool force)
 
 static void report_result(const char *ota_id, const char *result)
 {
-    if (!ota_id || !ota_id[0] || !strcmp(ota_id, "auto_update")) return;
+    if (!ota_id || !ota_id[0] || !strcmp(ota_id, OTA_AUTO_UPDATE_OTA_ID)) return;
     flush_pending_ack(true);
-    if (send_ack_once(ota_id, result)) return;
+    if (send_ack_once(ota_id, result)) {
+        if (!strcmp(result, "succeeded")) {
+            s_succeeded_ack_msg_id = s_last_ota_msg_id;
+            s_succeeded_ack_next_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+        }
+        memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+        return;
+    }
     memset(&s_pending_ack, 0, sizeof(s_pending_ack));
     snprintf(s_pending_ack.ota_id, sizeof(s_pending_ack.ota_id), "%s", ota_id);
     snprintf(s_pending_ack.result, sizeof(s_pending_ack.result), "%s", result);
@@ -200,6 +272,7 @@ static void fail_active(const char *result)
     remember_auto_failure();
     if (s_active.is_auto_update) {
         ESP_LOGE(TAG, "auto_update OTA failed: %s", result);
+        device_mqtt_service_report_auto_update_failure(esp_app_get_description()->version);
     }
     report_result(s_active.ota_id, result);
     clear_offer(&s_active);
@@ -384,6 +457,15 @@ esp_err_t device_ota_init(void)
                  (long long)OTA_HEALTH_CHECK_TIMEOUT_MS);
     }
 #endif
+    s_succeeded_ack_msg_id = -1;
+    s_last_ota_msg_id = -1;
+    load_pending_ack();
+    if (s_last_active_ota_id[0] && s_pending_ack.ota_id[0] &&
+        !strcmp(s_pending_ack.result, "succeeded") &&
+        !strcmp(s_pending_ack.ota_id, s_last_active_ota_id)) {
+        s_succeeded_ack_next_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
+        memset(&s_pending_ack, 0, sizeof(s_pending_ack));
+    }
     return ESP_OK;
 }
 
@@ -452,7 +534,8 @@ static void poll_health_check(bool call_state_idle, bool wait_wake, bool network
     if (s_health_deadline_ms) {
         const device_handshake_response_t *cfg = device_handshake_service_get_configuration();
         bool healthy = wait_wake && call_state_idle && network_available &&
-            device_handshake_service_is_enabled() && !device_handshake_service_is_blocked() && cfg != NULL;
+            device_handshake_service_is_enabled() && !device_handshake_service_is_blocked() &&
+            device_handshake_service_has_online_handshake();
         if (healthy) {
             esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
             if (err == ESP_OK) {
@@ -466,12 +549,23 @@ static void poll_health_check(bool call_state_idle, bool wait_wake, bool network
         }
     }
 #endif
-    if (s_just_cancelled_rollback && s_last_active_ota_id[0]) {
+    if (s_just_cancelled_rollback && s_last_active_ota_id[0] && !s_succeeded_ack_next_ms) {
         if (send_ack_once(s_last_active_ota_id, "succeeded")) {
-            clear_saved_last_ota();
+            s_succeeded_ack_msg_id = s_last_ota_msg_id;
+            s_succeeded_ack_next_ms = now_ms() + OTA_ACK_RETRY_INTERVAL_MS;
             s_just_cancelled_rollback = false;
         }
     }
+    poll_succeeded_ack_locked();
+}
+
+bool device_ota_poll_succeeded_ack(void)
+{
+    lock_state();
+    poll_succeeded_ack_locked();
+    bool waiting = s_succeeded_ack_next_ms != 0 || s_pending_ack.ota_id[0] != 0;
+    unlock_state();
+    return !waiting;
 }
 
 void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_available,

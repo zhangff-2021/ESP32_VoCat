@@ -29,5 +29,7 @@ void device_ota_offer(const char *ota_id, const char *version,
 /* 由主任务在握手成功后调用；刷新同一 ota_id 的过期签名 URL。 */
 void device_ota_refresh_url(const char *ota_id, const char *version,
                             const char *url, const char *sha256);
+/* 主动推送工单未收到 succeeded PUBACK 时重试回报；返回是否仍在等待确认。 */
+bool device_ota_poll_succeeded_ack(void);
 
 #endif

@@ -31,6 +31,8 @@
 extern const char mqtt_ca[] asm("_binary_device_mqtt_ca_pem_start");
 #endif
 
+#define MQTT_AUTO_UPDATE_ACK_ID "auto_update"
+
 static const char *TAG = "device_mqtt";
 #define MQTT_CONTROL_QUEUE_SIZE 48
 #define MQTT_STATUS_PERIOD_MS 60000
@@ -53,6 +55,8 @@ static device_mqtt_delivery_t *s_main_delivery; /* 仅主任务使用；最多�
 
 typedef struct { int id, msg_id, code, raw_code, tls_error, tls_flags; } mqtt_notice_t;
 typedef struct { device_mqtt_delivery_t *tasks; bool handled; } mqtt_result_t;
+typedef struct { int msg_id; char ota_id[DEVICE_OTA_MAX_ID + 1]; char result[16];
+                 bool awaiting_puback; } mqtt_ota_ack_t;
 /* worker 独占；assembly 仅 MQTT 回调写，stop/destroy 等回调退出后复位。 */
 typedef struct {
     mqtt_settings_t settings;
@@ -70,6 +74,8 @@ typedef struct {
     device_mqtt_delivery_t *active; /* 暂借给主任务；归还前不修改批次内容。 */
 } mqtt_worker_t;
 static mqtt_worker_t *s_worker;
+static mqtt_ota_ack_t s_ota_ack;
+static int s_ota_pubacked_msg_id = -1;
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -137,6 +143,7 @@ static void stop_client(mqtt_worker_t *w)
     w->connected = w->subscribed = w->subscription_rejected = false;
     w->status_id = w->subscribe_id = -1;
     w->connect_deadline = w->subscription_deadline = 0;
+    s_ota_ack.awaiting_puback = false;
     memset(&w->assembly, 0, sizeof(w->assembly));
     xQueueReset(s_control);
     atomic_store(&s_callback_overflow, false);
@@ -448,6 +455,12 @@ static void consume_notice(mqtt_worker_t *w, const mqtt_notice_t *event)
             w->status_id = -1;
             w->retry.failures = 0;
         }
+        if (s_ota_ack.awaiting_puback && event->msg_id == s_ota_ack.msg_id) {
+            ESP_LOGI(TAG, "OTA ack PUBACK: ota_id=%s result=%s msg_id=%d",
+                     s_ota_ack.ota_id, s_ota_ack.result, event->msg_id);
+            s_ota_ack.awaiting_puback = false;
+            s_ota_pubacked_msg_id = event->msg_id;
+        }
         break;
     }
     case MQTT_EVENT_ERROR:
@@ -739,7 +752,9 @@ bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_resu
 {
     if (!s_started || !s_worker || !ota_id || !ota_id[0] || !ota_result || !ota_result[0] ||
         !firmware_version || !firmware_version[0]) return false;
+    bool auto_update = !strcmp(ota_id, MQTT_AUTO_UPDATE_ACK_ID);
     if (!s_worker->client || !s_worker->settings.configured || !s_worker->connected) return false;
+    if (!auto_update && s_ota_ack.awaiting_puback) return false;
     char publish_topic[sizeof(s_worker->settings.config.publish_topic)];
     snprintf(publish_topic, sizeof(publish_topic), "%s", s_worker->settings.config.publish_topic);
     char ack_topic[129];
@@ -755,11 +770,36 @@ bool device_mqtt_service_report_ota_ack(const char *ota_id, const char *ota_resu
         msg_id = esp_mqtt_client_enqueue(s_worker->client, ack_topic, json, 0, 1, 0, true);
     }
     if (msg_id >= 0) {
-        ESP_LOGI(TAG, "OTA ack queued: ota_result=%s msg_id=%d", ota_result, msg_id);
+        if (auto_update) {
+            ESP_LOGI(TAG, "auto_update OTA ack queued: ota_result=%s msg_id=%d", ota_result, msg_id);
+        } else {
+            s_ota_ack.msg_id = msg_id;
+            s_ota_ack.awaiting_puback = true;
+            snprintf(s_ota_ack.ota_id, sizeof(s_ota_ack.ota_id), "%s", ota_id);
+            snprintf(s_ota_ack.result, sizeof(s_ota_ack.result), "%s", ota_result);
+            ESP_LOGI(TAG, "OTA ack queued: ota_id=%s ota_result=%s msg_id=%d; awaiting PUBACK",
+                     ota_id, ota_result, msg_id);
+        }
     } else {
         ESP_LOGW(TAG, "OTA ack failed: ota_result=%s", ota_result);
     }
     cJSON_free(json);
     cJSON_Delete(root);
     return msg_id >= 0;
+}
+
+void device_mqtt_service_report_auto_update_failure(const char *firmware_version)
+{
+    (void)device_mqtt_service_report_ota_ack(MQTT_AUTO_UPDATE_ACK_ID, "failed",
+                                             firmware_version);
+}
+
+bool device_mqtt_service_ota_ack_pubacked(int msg_id)
+{
+    return msg_id >= 0 && s_ota_pubacked_msg_id == msg_id;
+}
+
+int device_mqtt_service_current_ota_ack_msg_id(void)
+{
+    return s_ota_ack.msg_id;
 }
