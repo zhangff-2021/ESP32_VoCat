@@ -112,6 +112,8 @@ static void render(void)
     char volume[40], brightness[40];
     snprintf(volume, sizeof(volume), "音量  %d", s_state.volume);
     snprintf(brightness, sizeof(brightness), "亮度  %d%%", s_state.brightness);
+    char version_line[80];
+    snprintf(version_line, sizeof(version_line), "版本 %s", s_state.current_version);
     switch (s_page) {
     case UI_PAGE_HOME:
         if (status_text(s_state.status)) item(0, 50, 52, 260, 36, status_text(s_state.status), false);
@@ -123,12 +125,13 @@ static void render(void)
         item(3, 105, 84, 150, 44, volume, false);
         button(4, &ui_settings_buttons[2], "-"); button(5, &ui_settings_buttons[3], "+");
         item(6, 105, 140, 150, 44, brightness, false);
-        item(7, 80, 193, 200, 26, "当前网络", false);
-        item(8, 52, 219, 256, 28, s_state.wifi_connected ? s_state.ssid :
+        item(7, 80, 186, 200, 24, "当前网络", false);
+        item(8, 52, 210, 256, 26, s_state.wifi_connected ? s_state.ssid :
              s_state.wifi_connecting ? "连接中" : "未连接", false);
         lv_label_set_long_mode(s_labels[8], LV_LABEL_LONG_SCROLL_CIRCULAR);
+        item(11, 30, 236, 300, 24, version_line, false);
         button(9, &ui_settings_buttons[4], "进入配网"); button(10, &ui_settings_buttons[5], "返回");
-        if (s_notice) item(11, 80, 307, 200, 26, s_notice, false);
+        if (s_notice) item(12, 80, 307, 200, 26, s_notice, false);
         break;
     case UI_PAGE_CONFIRM:
         item(0, 70, 46, 220, 36, "进入配网", false);
@@ -147,12 +150,30 @@ static void render(void)
         break;
     case UI_PAGE_OTA_CONFIRM: {
         char ota_text[128];
-        snprintf(ota_text, sizeof(ota_text), "发现新版本 %s\n是否升级？",
-                 s_state.ota_version[0] ? s_state.ota_version : "可用版本");
+        if (s_state.ota_success) {
+            snprintf(ota_text, sizeof(ota_text), "升级成功\n当前版本 %s", s_state.current_version);
+        } else if (s_state.ota_error[0]) {
+            snprintf(ota_text, sizeof(ota_text), "%s，可重试或稍后提醒", s_state.ota_error);
+        } else if (s_state.status == UI_STATUS_OTA_UPGRADING) {
+            snprintf(ota_text, sizeof(ota_text), "正在升级 %s\n已下载 %d%%",
+                     s_state.ota_version[0] ? s_state.ota_version : "", s_state.ota_progress);
+        } else {
+            snprintf(ota_text, sizeof(ota_text), "发现新版本 %s\n是否升级？",
+                     s_state.ota_version[0] ? s_state.ota_version : "可用版本");
+        }
         item(0, 70, 46, 220, 36, "OTA升级提示", false);
         item(1, 35, 120, 290, 76, ota_text, false);
-        button(2, &ui_ota_confirm_buttons[0], "稍后");
-        button(3, &ui_ota_confirm_buttons[1], "确定");
+        if (s_state.ota_success) {
+            button(3, &ui_ota_confirm_buttons[1], "确定");
+        } else if (s_state.ota_error[0]) {
+            button(2, &ui_ota_confirm_buttons[0], "稍后");
+            button(3, &ui_ota_confirm_buttons[1], "重试");
+        } else if (s_state.status == UI_STATUS_OTA_UPGRADING) {
+            item(3, 184, 232, 110, 48, "升级中", false);
+        } else {
+            button(2, &ui_ota_confirm_buttons[0], "稍后");
+            button(3, &ui_ota_confirm_buttons[1], "确定");
+        }
         break;
     }
     }
@@ -183,7 +204,6 @@ static void set_page(ui_page_t page)
         lv_obj_set_y(s_menu_layer, 0);
         set_layer_visible(s_home_layer, page == UI_PAGE_HOME);
         set_layer_visible(s_menu_layer, page != UI_PAGE_HOME);
-        if (page == UI_PAGE_OTA_CONFIRM) touch_service_cancel();
     }
 }
 
@@ -211,6 +231,9 @@ static void handle_touch(ui_touch_result_t touch)
         set_page(UI_PAGE_HOME); return;
     }
     if (touch.gesture != UI_GESTURE_TAP) return;
+    if (s_page == UI_PAGE_OTA_CONFIRM) {
+        if (s_state.status == UI_STATUS_OTA_UPGRADING && !s_state.ota_success) return;
+    }
     switch (ui_hit_test(s_page, touch.x, touch.y)) {
     case UI_ACTION_TALK: post_action(EV_UI_TALK, false); break;
     case UI_ACTION_VOLUME_DOWN: post_action(EV_BUTTON_VOLUME_DOWN, false); break;
@@ -236,10 +259,11 @@ static void ui_task(void *arg)
             bool was_provisioning = s_state.provisioning;
             s_state = snapshot;
             if (snapshot.status == UI_STATUS_OTA_UPGRADING) {
-                set_page(UI_PAGE_HOME);
+                set_page(UI_PAGE_OTA_CONFIRM);
             } else if (snapshot.provisioning) {
                 set_page(UI_PAGE_PROVISION);
-            } else if (snapshot.ota_version[0] != 0 && !snapshot.provisioning) {
+            } else if ((snapshot.ota_version[0] != 0 || snapshot.ota_error[0] != 0 ||
+                        snapshot.ota_success) && !snapshot.provisioning) {
                 set_page(UI_PAGE_OTA_CONFIRM);
             } else if (was_provisioning || s_page == UI_PAGE_OTA_CONFIRM) {
                 set_page(UI_PAGE_HOME);

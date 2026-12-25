@@ -3,6 +3,7 @@
 #include "device_ota_policy.h"
 #include "device_mqtt_service.h"
 #include "device_handshake_service.h"
+#include "wifi_service.h"
 #include "tls_trust_anchor.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
@@ -13,6 +14,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -33,7 +35,10 @@ static const char *TAG = "device_ota";
 #define OTA_REFRESH_TIMEOUT_MS 60000LL
 #define OTA_ACK_RETRY_INTERVAL_MS 5000LL
 #define OTA_ACK_RETRY_LIMIT 12
-#define OTA_DOWNLOAD_STEPS_PER_POLL 2
+#define OTA_DOWNLOAD_STEPS_PER_POLL 8
+#define OTA_DOWNLOAD_STALL_TIMEOUT_MS 30000LL
+#define OTA_DOWNLOAD_RETRY_LIMIT 3
+#define OTA_DOWNLOAD_RETRY_BASE_MS 2000LL
 #define OTA_SHA_BUF_SIZE 4096
 
 typedef struct {
@@ -59,6 +64,10 @@ static ota_offer_t s_active;
 static device_ota_phase_t s_phase;
 static bool s_confirm_requested, s_defer_requested;
 static bool s_should_prompt;
+static char s_last_error[32];
+static bool s_show_success;
+static int64_t s_success_until_ms;
+static char s_success_version[DEVICE_OTA_MAX_VERSION + 1];
 static bool s_url_retry_available;
 static bool s_refresh_completed;
 static int64_t s_refresh_deadline_ms;
@@ -69,6 +78,17 @@ static bool s_just_cancelled_rollback;
 static int s_succeeded_ack_msg_id;
 static int64_t s_succeeded_ack_next_ms;
 static int s_last_ota_msg_id;
+static int s_open_wait_ticks;
+static bool s_open_pending;
+static int s_download_retries;
+static int64_t s_retry_after_ms;
+static int s_download_progress;
+static bool s_download_net_active;
+static bool s_waiting_accepted_ack;
+static int s_accepted_ack_msg_id;
+static int64_t s_accepted_ack_deadline_ms;
+static int s_last_downloaded_bytes;
+static int64_t s_last_download_progress_ms;
 static esp_https_ota_handle_t s_https_ota;
 static volatile int s_http_status;
 static SemaphoreHandle_t s_lock;
@@ -91,11 +111,27 @@ static bool device_ota_sha256_hex(const char *value)
 }
 
 bool device_ota_is_upgrading(void) { return s_phase != DEVICE_OTA_IDLE; }
+bool device_ota_waiting_ack(void) { return s_waiting_accepted_ack; }
 bool device_ota_has_pending(void) { return s_pending.ota_id[0] != 0; }
 const char *device_ota_last_active_id(void) { return s_last_active_ota_id; }
 
-void device_ota_user_confirm(void) { lock_state(); s_confirm_requested = true; unlock_state(); }
-void device_ota_user_defer(void) { lock_state(); s_defer_requested = true; unlock_state(); }
+void device_ota_user_confirm(void) {
+    lock_state();
+    if (s_show_success) {
+        s_show_success = false;
+        unlock_state();
+        return;
+    }
+    s_last_error[0] = 0;
+    s_confirm_requested = true;
+    unlock_state();
+}
+void device_ota_user_defer(void) {
+    lock_state();
+    s_last_error[0] = 0;
+    s_defer_requested = true;
+    unlock_state();
+}
 
 bool device_ota_should_prompt(void) { return s_should_prompt; }
 
@@ -103,8 +139,32 @@ void device_ota_current_offer(char *version, size_t version_size)
 {
     if (!version || !version_size) return;
     lock_state();
-    snprintf(version, version_size, "%s", s_pending.version);
+    snprintf(version, version_size, "%s", s_pending.version[0] ? s_pending.version : s_active.version);
     unlock_state();
+}
+void device_ota_current_error(char *text, size_t size)
+{
+    if (!text || !size) return;
+    lock_state();
+    snprintf(text, size, "%s", s_last_error);
+    unlock_state();
+}
+bool device_ota_should_show_success(char *version, size_t size)
+{
+    lock_state();
+    bool show = s_show_success && now_ms() < s_success_until_ms;
+    if (!show) s_show_success = false;
+    if (show && version && size) snprintf(version, size, "%s", s_success_version);
+    unlock_state();
+    return show;
+}
+
+int device_ota_progress_percent(void)
+{
+    lock_state();
+    int progress = s_download_progress;
+    unlock_state();
+    return progress;
 }
 
 static void save_deferral(void)
@@ -187,6 +247,7 @@ static bool send_ack_once(const char *ota_id, const char *result)
     if (!ota_id || !ota_id[0] || !strcmp(ota_id, OTA_AUTO_UPDATE_OTA_ID)) return false;
     if (!device_mqtt_service_report_ota_ack(ota_id, result, esp_app_get_description()->version)) return false;
     s_last_ota_msg_id = device_mqtt_service_current_ota_ack_msg_id();
+    if (!strcmp(result, "accepted")) s_accepted_ack_msg_id = s_last_ota_msg_id;
     save_pending_ack(ota_id, result);
     return true;
 }
@@ -254,6 +315,31 @@ static void close_https_ota(void)
     }
 }
 
+static void set_download_net_active(bool active)
+{
+    if (s_download_net_active == active) return;
+    s_download_net_active = active;
+    (void)wifi_service_set_net_active(active);
+}
+
+static bool schedule_download_retry(const char *reason)
+{
+    if (s_download_retries >= OTA_DOWNLOAD_RETRY_LIMIT) {
+        ESP_LOGE(TAG, "OTA download retry exhausted after %d retries: %s",
+                 s_download_retries, reason);
+        return false;
+    }
+    s_download_retries++;
+    close_https_ota();
+    s_open_pending = true;
+    s_open_wait_ticks = 0;
+    s_retry_after_ms = now_ms() + OTA_DOWNLOAD_RETRY_BASE_MS * s_download_retries;
+    ESP_LOGW(TAG, "OTA download retry %d/%d scheduled after %s in %lld ms",
+             s_download_retries, OTA_DOWNLOAD_RETRY_LIMIT, reason,
+             (long long)(OTA_DOWNLOAD_RETRY_BASE_MS * s_download_retries));
+    return true;
+}
+
 static void clear_offer(ota_offer_t *offer)
 {
     memset(offer, 0, sizeof(*offer));
@@ -268,15 +354,29 @@ static void remember_auto_failure(void)
 
 static void fail_active(const char *result)
 {
+    char failed_ota_id[DEVICE_OTA_MAX_ID + 1];
+    snprintf(failed_ota_id, sizeof(failed_ota_id), "%s", s_active.ota_id);
     close_https_ota();
+    set_download_net_active(false);
+    s_download_progress = 0;
+    s_waiting_accepted_ack = false;
+    s_accepted_ack_msg_id = -1;
+    s_accepted_ack_deadline_ms = 0;
     remember_auto_failure();
     if (s_active.is_auto_update) {
+        s_last_error[0] = 0;
         ESP_LOGE(TAG, "auto_update OTA failed: %s", result);
         device_mqtt_service_report_auto_update_failure(esp_app_get_description()->version);
+        clear_offer(&s_active);
+        clear_offer(&s_pending);
+    } else {
+        snprintf(s_last_error, sizeof(s_last_error), "升级失败");
+        if (s_pending.ota_id[0] == 0) {
+            s_pending = s_active;
+        }
+        clear_offer(&s_active);
     }
-    report_result(s_active.ota_id, result);
-    clear_offer(&s_active);
-    clear_offer(&s_pending);
+    report_result(failed_ota_id, result);
     s_should_prompt = false;
     s_phase = DEVICE_OTA_IDLE;
 }
@@ -295,8 +395,8 @@ static esp_err_t open_https_ota(void)
     s_http_status = 0;
     esp_http_client_config_t http_config = {
         .url = s_active.url,
-        .timeout_ms = 30000,
-        .buffer_size = 2048,
+        .timeout_ms = 15000,
+        .buffer_size = 4096,
         .buffer_size_tx = 512,
         .event_handler = ota_http_event_handler,
 #ifdef DEVICE_PLATFORM_TLS_CA
@@ -305,9 +405,10 @@ static esp_err_t open_https_ota(void)
         .crt_bundle_attach = esp_crt_bundle_attach,
 #endif
     };
-    esp_https_ota_config_t ota_config = { .http_config = &http_config };
+    esp_https_ota_config_t ota_config = { .http_config = &http_config, .buffer_caps = MALLOC_CAP_SPIRAM };
     esp_err_t err = esp_https_ota_begin(&ota_config, &s_https_ota);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_https_ota_begin failed: %s http_status=%d", esp_err_to_name(err), s_http_status);
         s_https_ota = NULL;
         ESP_LOGW(TAG, "HTTPS OTA begin failed: %s http_status=%d", esp_err_to_name(err), s_http_status);
     }
@@ -319,8 +420,21 @@ static void start_download(bool url_retry_available)
     s_phase = DEVICE_OTA_DOWNLOADING;
     s_url_retry_available = url_retry_available;
     s_refresh_completed = false;
+    s_open_wait_ticks = 0;
+    s_open_pending = true;
+    s_download_retries = 0;
+    s_retry_after_ms = 0;
+    s_download_progress = 0;
+    set_download_net_active(true);
     device_ota_policy_clear_deferral(&s_policy);
     save_deferral();
+}
+
+static void open_download_now(void)
+{
+    ESP_LOGI(TAG, "Opening OTA HTTPS after background pause: internal_free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     esp_err_t err = open_https_ota();
     if (err != ESP_OK) {
         if (s_http_status == 403 && s_url_retry_available) {
@@ -333,10 +447,17 @@ static void start_download(bool url_retry_available)
             ESP_LOGW(TAG, "OTA URL rejected (403); refreshing handshake once");
             return;
         }
+        if (schedule_download_retry("HTTPS begin failed")) return;
         fail_active("failed");
         return;
     }
-    ESP_LOGI(TAG, "OTA download started: version=%s", s_active.version);
+    s_open_pending = false;
+    s_retry_after_ms = 0;
+    s_download_progress = 0;
+    s_last_downloaded_bytes = 0;
+    s_last_download_progress_ms = now_ms();
+    ESP_LOGI(TAG, "OTA download started: version=%s internal_free=%u",
+             s_active.version, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 /* 流式哈希非运行分区中实际写入的镜像字节（与 sha256sum firmware.bin 口径一致），不提交 otadata。 */
@@ -382,13 +503,41 @@ static bool verify_written_sha256(void)
 static void download_step(void)
 {
     if (!s_https_ota) {
+        if (s_open_pending) return;
         fail_active("failed");
         return;
     }
     esp_err_t err = ESP_OK;
     for (int i = 0; i < OTA_DOWNLOAD_STEPS_PER_POLL; ++i) {
         err = esp_https_ota_perform(s_https_ota);
+        if (esp_https_ota_get_image_len_read(s_https_ota) != s_last_downloaded_bytes) {
+            s_last_download_progress_ms = now_ms();
+        }
         if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) break;
+        if (now_ms() - s_last_download_progress_ms > OTA_DOWNLOAD_STALL_TIMEOUT_MS) break;
+    }
+    int read_bytes = esp_https_ota_get_image_len_read(s_https_ota);
+    int image_size = esp_https_ota_get_image_size(s_https_ota);
+    if (image_size > 0) {
+        int percent = (int)(((int64_t)read_bytes * 100) / image_size);
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        s_download_progress = percent;
+    }
+    if (read_bytes != s_last_downloaded_bytes) {
+        s_last_downloaded_bytes = read_bytes;
+        s_last_download_progress_ms = now_ms();
+        if ((read_bytes % (64 * 1024)) < (8 * 1024)) {
+            ESP_LOGI(TAG, "OTA progress=%d bytes internal_free=%u",
+                     read_bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
+    } else if (err == ESP_ERR_HTTPS_OTA_IN_PROGRESS &&
+               now_ms() - s_last_download_progress_ms > OTA_DOWNLOAD_STALL_TIMEOUT_MS) {
+        ESP_LOGE(TAG, "OTA download stalled >%lld ms at %d bytes; aborting",
+                 (long long)OTA_DOWNLOAD_STALL_TIMEOUT_MS, read_bytes);
+        if (schedule_download_retry("download stalled")) return;
+        fail_active("failed");
+        return;
     }
     if (err == ESP_ERR_HTTPS_OTA_IN_PROGRESS) return;
     if (err != ESP_OK || !esp_https_ota_is_complete_data_received(s_https_ota)) {
@@ -403,9 +552,13 @@ static void download_step(void)
             ESP_LOGW(TAG, "OTA URL rejected (403); refreshing handshake once");
             return;
         }
+        if (schedule_download_retry("download failed")) return;
         fail_active("failed");
         return;
     }
+    ESP_LOGI(TAG, "OTA download loop finished: err=%s read=%d complete=%d target_len_check_start",
+             esp_err_to_name(err), esp_https_ota_get_image_len_read(s_https_ota),
+             (int)esp_https_ota_is_complete_data_received(s_https_ota));
     if (!verify_written_sha256()) {
         fail_active("failed");
         return;
@@ -418,6 +571,8 @@ static void download_step(void)
         return;
     }
     save_last_active_ota(s_active.ota_id);
+    set_download_net_active(false);
+    s_download_progress = 100;
     ESP_LOGI(TAG, "OTA verified and boot partition updated; restarting");
     s_phase = DEVICE_OTA_REBOOTING;
     clear_offer(&s_active);
@@ -455,10 +610,16 @@ esp_err_t device_ota_init(void)
         s_health_deadline_ms = now_ms() + OTA_HEALTH_CHECK_TIMEOUT_MS;
         ESP_LOGI(TAG, "Pending verification after OTA reboot; health check timeout=%lld ms",
                  (long long)OTA_HEALTH_CHECK_TIMEOUT_MS);
+        if (device_handshake_service_refresh() == ESP_OK) {
+            ESP_LOGI(TAG, "Forced online handshake for OTA health check");
+        } else {
+            ESP_LOGW(TAG, "Failed to force online handshake for OTA health check");
+        }
     }
 #endif
     s_succeeded_ack_msg_id = -1;
     s_last_ota_msg_id = -1;
+    s_accepted_ack_msg_id = -1;
     load_pending_ack();
     if (s_last_active_ota_id[0] && s_pending_ack.ota_id[0] &&
         !strcmp(s_pending_ack.result, "succeeded") &&
@@ -507,6 +668,10 @@ void device_ota_offer(const char *ota_id, const char *version,
     if (!ota_id || !ota_id[0] || !version || !version[0] || !url || !url[0] ||
         strncmp(url, "https://", 8) != 0 || !device_ota_text_valid(ota_id) ||
         !device_ota_text_valid(version) || !device_ota_sha256_hex(sha256)) return;
+    if (strcmp(version, esp_app_get_description()->version) == 0) {
+        ESP_LOGI(TAG, "Ignoring OTA offer for already running version=%s", version);
+        return;
+    }
     lock_state();
     if (s_phase != DEVICE_OTA_IDLE && (s_phase != DEVICE_OTA_WAIT_REFRESH ||
         strcmp(s_active.ota_id, ota_id) != 0)) {
@@ -541,6 +706,10 @@ static void poll_health_check(bool call_state_idle, bool wait_wake, bool network
             if (err == ESP_OK) {
                 s_health_deadline_ms = 0;
                 s_just_cancelled_rollback = true;
+                s_show_success = true;
+                s_success_until_ms = now_ms() + 15000;
+                snprintf(s_success_version, sizeof(s_success_version), "%s",
+                         esp_app_get_description()->version);
                 ESP_LOGI(TAG, "OTA health check passed; rollback cancelled");
             }
         } else if (now_ms() >= s_health_deadline_ms) {
@@ -575,6 +744,20 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
     poll_health_check(call_state_idle, wait_wake, network_available);
     flush_pending_ack(false);
 
+    if (s_waiting_accepted_ack) {
+        if (s_accepted_ack_msg_id >= 0 &&
+            device_mqtt_service_ota_ack_pubacked(s_accepted_ack_msg_id)) {
+            s_waiting_accepted_ack = false;
+            ESP_LOGI(TAG, "OTA accepted ack confirmed by broker PUBACK");
+        } else if (now_ms() >= s_accepted_ack_deadline_ms) {
+            s_waiting_accepted_ack = false;
+            ESP_LOGW(TAG, "OTA accepted ack PUBACK timeout; starting download");
+        } else {
+            unlock_state();
+            return;
+        }
+    }
+
     if (s_phase == DEVICE_OTA_WAIT_REFRESH) {
         if (s_refresh_completed) {
             start_download(false);
@@ -587,7 +770,16 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
     }
     if (s_phase == DEVICE_OTA_DOWNLOADING) {
         bool can_read = network_available && (!s_active.is_auto_update || (allow_background_http && !audio_busy));
-        if (can_read) download_step();
+        if (can_read && s_open_pending) {
+            /* 先让 app_main 断开待机 WSS 与 MQTT，给 HTTPS OTA 的 TLS 握手腾出内部 RAM。 */
+            if (s_retry_after_ms && now_ms() < s_retry_after_ms) {
+                unlock_state();
+                return;
+            }
+            if (++s_open_wait_ticks >= 5) open_download_now();
+        } else if (can_read) {
+            download_step();
+        }
         unlock_state();
         return;
     }
@@ -607,6 +799,8 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
             s_active = s_pending;
             clear_offer(&s_pending);
             report_result(s_active.ota_id, "accepted");
+            s_waiting_accepted_ack = true;
+            s_accepted_ack_deadline_ms = now_ms() + 15000;
             start_download(true);
         }
         unlock_state();
@@ -615,6 +809,7 @@ void device_ota_poll(bool call_state_idle, bool wait_wake, bool network_availabl
     if (s_defer_requested) {
         s_defer_requested = false;
         s_should_prompt = false;
+        s_last_error[0] = 0;
         if (s_pending.ota_id[0]) {
             device_ota_policy_defer(&s_policy, current_version, s_pending.version, s_pending.ota_id);
             save_deferral();

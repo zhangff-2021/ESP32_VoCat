@@ -16,7 +16,7 @@ endif()
 
 include("$ENV{IDF_PATH}/tools/cmake/project.cmake")
 set(COMPONENTS main)
-set(PROJECT_VER "1.1.0-vocat-transfer")
+set(PROJECT_VER "1.2.0-ota-test4")
 
 project(vocat_korvo_agent)
 

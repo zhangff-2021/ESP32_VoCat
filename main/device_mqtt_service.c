@@ -571,6 +571,10 @@ static void mqtt_worker_step(mqtt_worker_t *w, mqtt_settings_t *next)
         if (w->settings.configured) consume_task(w, payload);
         free(payload);
     }
+    if (!atomic_load(&s_network_active) && w->client) {
+        ESP_LOGI(TAG, "Network active paused; stopping MQTT client to free TLS heap");
+        stop_client(w);
+    }
     if (atomic_exchange(&s_callback_overflow, false)) {
         ESP_LOGE(TAG, "MQTT receive/control queue full; resynchronizing");
         connection_failed(w, 0);

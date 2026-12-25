@@ -294,7 +294,11 @@ static void handle_frame(const rx_frame_t *packet)
     } else if (msg.evt == PROTO_EVT_SESSION_CLOSED) {
         ESP_LOGI(TAG, "Platform closed session reason=%s",
                  msg.session_close_reason[0] ? msg.session_close_reason : "unknown");
+        ESP_LOGI(TAG, "Publishing EV_WS_SESSION_CLOSED reason=%s generation=%u packet_generation=%u",
+                 msg.session_close_reason[0] ? msg.session_close_reason : "unknown",
+                 (unsigned)atomic_load(&generation), (unsigned)packet->generation);
         publish(EV_WS_SESSION_CLOSED, packet->generation);
+        ESP_LOGI(TAG, "Session.closed handled; gateway will not close WS; device owns transport shutdown");
     } else if (msg.evt == PROTO_EVT_ERROR) {
         log_server_error(&msg);
         bool auth_failed = state == WS_STATE_AUTHING || preconnect_auth_sent ||

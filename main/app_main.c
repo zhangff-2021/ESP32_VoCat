@@ -28,6 +28,7 @@
 #include "esp_mac.h"
 #include "esp_flash.h"
 #include "esp_psram.h"
+#include "esp_app_desc.h"
 #include "esp_event.h"
 #include "esp_netif_types.h"
 #include "esp_wifi.h"
@@ -72,7 +73,7 @@ static int64_t s_brightness_save_at_ms;
 static bool s_ui_ready;
 
 #define MAIN_TASK_PRIORITY   5
-#define MAIN_TASK_STACK     8192
+#define MAIN_TASK_STACK     10240
 
 /* ── 系统初始化 ─────────────────────────────────────────────── */
 
@@ -304,6 +305,19 @@ static void handle_voice_auth_failure(const char *reason)
 
 static void prepare_standby_websocket(void)
 {
+    if (device_ota_is_upgrading() && !device_ota_waiting_ack()) {
+        if (ws_service_get_state() != WS_STATE_DISCONNECTED) {
+            ESP_LOGI(TAG, "Pausing standby WebSocket during OTA to free internal RAM");
+            (void)ws_service_disconnect();
+            d3_preconnect_ready = false;
+        }
+        if (mqtt_network_active) {
+            mqtt_network_active = false;
+            device_mqtt_service_set_network_active(false);
+            ESP_LOGI(TAG, "Pausing MQTT during OTA to free internal RAM");
+        }
+        return;
+    }
     if (wifi_service_get_state() != WIFI_STATE_GOT_IP || provisioning_service_is_active() ||
         session_requested) return;
     if (d3_retry_pending) {
@@ -722,8 +736,20 @@ static void update_ui_snapshot(int64_t now)
     }
     if (device_ota_is_upgrading()) {
         snapshot.status = UI_STATUS_OTA_UPGRADING;
+        device_ota_current_offer(snapshot.ota_version, sizeof(snapshot.ota_version));
+        snapshot.ota_progress = device_ota_progress_percent();
     } else if (device_ota_should_prompt()) {
         snapshot.status = UI_STATUS_WAIT_WAKE;
+        device_ota_current_offer(snapshot.ota_version, sizeof(snapshot.ota_version));
+    }
+    device_ota_current_error(snapshot.ota_error, sizeof(snapshot.ota_error));
+    snprintf(snapshot.current_version, sizeof(snapshot.current_version), "%s",
+             esp_app_get_description()->version);
+    if (device_ota_should_show_success(NULL, 0)) {
+        snapshot.ota_success = true;
+        snapshot.status = UI_STATUS_WAIT_WAKE;
+    }
+    if (snapshot.ota_error[0]) {
         device_ota_current_offer(snapshot.ota_version, sizeof(snapshot.ota_version));
     }
     ui_service_update(&snapshot);
