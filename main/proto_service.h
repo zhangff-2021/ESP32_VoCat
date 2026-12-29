@@ -90,6 +90,9 @@ typedef struct {
 #define PROTO_TRANSFER_TICKET_MAX 1024u
 #define PROTO_TRANSFER_AUTH_FRAME_SIZE \
     (PROTO_AUTH_TOKEN_MAX * 6 + PROTO_TRANSFER_TICKET_MAX * 6 + 256)
+#define PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX 128u
+#define PROTO_TRANSFER_CONFIRM_AUTH_FRAME_SIZE \
+    (PROTO_AUTH_TOKEN_MAX * 6 + 64 * 6 + PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX * 6 + 256)
 typedef struct {
     char url[PROTO_WS_URL_MAX + 1];
     char token[PROTO_AUTH_TOKEN_MAX + 1];
@@ -128,6 +131,10 @@ size_t proto_build_reminder_auth_frame(char *buf, size_t buf_size, const char *t
 /* 转接场景：首条 auth 携带 join_ticket 加入既有房间；不携带 task_ids。 */
 size_t proto_build_transfer_auth_frame(char *buf, size_t buf_size, const char *token,
                                        const char *device_id, const char *join_ticket);
+/* ADR-0047 确认会话：首条 auth 只带 request_id，由 device-server 裁决用途；
+ * 设备不得自报 session_purpose，也不携带 join_ticket / task_ids。 */
+size_t proto_build_transfer_confirm_auth_frame(char *buf, size_t buf_size, const char *token,
+                                               const char *device_id, const char *request_id);
 
 /**
  * @brief Build `input_audio_buffer.append` JSON frame.

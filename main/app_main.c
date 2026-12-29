@@ -188,9 +188,28 @@ static void release_reminder(bool handled)
     reminder_task = NULL;
 }
 
+static bool reminder_is_transfer_confirm(void)
+{
+    return reminder_task && reminder_task->kind == DEVICE_DELIVERY_TRANSFER_CONFIRM;
+}
+
 static bool prepare_transfer_once(void)
 {
-    if (!reminder_task || !reminder_task->join_ticket[0]) return false;
+    if (!reminder_task) return false;
+    if (reminder_task->kind == DEVICE_DELIVERY_TRANSFER_CONFIRM) {
+        if (!reminder_task->request_id[0]) return false;
+        esp_err_t prepared = ws_service_prepare_transfer_confirm(reminder_task->device_id,
+                                                                 reminder_task->request_id);
+        if (prepared != ESP_OK) {
+            ESP_LOGW(TAG, "Transfer confirm auth preparation failed: %s", esp_err_to_name(prepared));
+            return false;
+        }
+        transfer_session_requested = true;
+        /* request_id 交给 WS 后焚毁本地副本；鉴权失败也不重放。 */
+        reminder_task->request_id[0] = 0;
+        return true;
+    }
+    if (!reminder_task->join_ticket[0]) return false;
     char ticket[DEVICE_TASK_TICKET_MAX + 1];
     snprintf(ticket, sizeof(ticket), "%s", reminder_task->join_ticket);
     esp_err_t prepared = ws_service_prepare_transfer(reminder_task->device_id, ticket);
@@ -208,15 +227,7 @@ static bool prepare_transfer_once(void)
 
 static void prepare_reminder_once(void)
 {
-    if (!reminder_task || reminder_task->count == 0) return;
-    if (reminder_task->join_ticket[0]) {
-        ESP_LOGW(TAG, "Preconnect unavailable when auth was prepared; dropping transfer id=%s",
-                 reminder_task->task_ids[0]);
-        device_mqtt_service_report_inbound_failure(reminder_task,
-                                                    "transfer_preconnect_unavailable", false);
-        release_reminder(true);
-        return;
-    }
+    if (!reminder_task || reminder_task->kind != DEVICE_DELIVERY_TASK || reminder_task->count == 0) return;
     const char *task_ids[DEVICE_TASK_QUEUE_SIZE];
     for (unsigned i = 0; i < reminder_task->count; ++i)
         task_ids[i] = reminder_task->task_ids[i];
@@ -419,6 +430,11 @@ static void retry_voice_connection(int64_t now)
         return; /* 只等待后台结果，不反复 stop，不占用音频/HTTP 工作任务。 */
     }
     waiting_for_credentials = false;
+    if (reminder_is_transfer_confirm() && ws_service_get_state() != WS_STATE_PRECONNECTED) {
+        ESP_LOGW(TAG, "Transfer confirm dropped: D3 preconnect unavailable");
+        end_conversation("transfer confirm preconnect unavailable");
+        return;
+    }
     if (ws_service_get_state() == WS_STATE_PRECONNECTED) {
         d3_preconnect_ready = false;
         d3_preconnect_deadline_ms = 0;
@@ -427,8 +443,12 @@ static void retry_voice_connection(int64_t now)
         d3_preconnect_token[0] = 0;
         ESP_LOGI(TAG, "Activating D3 preconnected WebSocket; credentials=%s",
                  readiness == DEVICE_WS_READY ? "device handshake" : "legacy NVS (handshake disabled)");
-        if (prepare_transfer_once()) {
-            /* join_ticket 已在首条 auth 中使用；不再携带提醒 task_ids。 */
+        if (reminder_task && reminder_task->kind != DEVICE_DELIVERY_TASK) {
+            if (!prepare_transfer_once()) {
+                ESP_LOGW(TAG, "Transfer dropped: one-time auth preparation failed");
+                end_conversation("transfer auth preparation failed");
+                return;
+            }
         } else {
             prepare_reminder_once();
         }
@@ -455,8 +475,12 @@ static void retry_voice_connection(int64_t now)
         configuration ? configuration->websocket.url : NULL,
         configuration ? configuration->websocket.token : NULL);
     if (err == ESP_OK) {
-        if (prepare_transfer_once()) {
-            /* join_ticket 已在首条 auth 中使用，不携带 task_ids。 */
+        if (reminder_task && reminder_task->kind != DEVICE_DELIVERY_TASK) {
+            if (!prepare_transfer_once()) {
+                ESP_LOGW(TAG, "Transfer dropped: one-time auth preparation failed");
+                end_conversation("transfer auth preparation failed");
+                return;
+            }
         } else {
             prepare_reminder_once();
         }
@@ -796,9 +820,11 @@ static void poll_reminder(void)
     reminder_task = device_mqtt_service_take_tasks();
     if (!reminder_task) return;
     if (conversation_active) {
-        if (reminder_task->join_ticket[0]) {
-            ESP_LOGW(TAG, "Transfer dropped: busy (id=%s; ticket not replayed)",
-                     reminder_task->task_ids[0]);
+        if (reminder_task->kind != DEVICE_DELIVERY_TASK) {
+            bool is_confirm = reminder_task->kind == DEVICE_DELIVERY_TRANSFER_CONFIRM;
+            ESP_LOGW(TAG, "%s dropped: busy (%s; one-time request not replayed)",
+                     is_confirm ? "Transfer confirm" : "Transfer",
+                     is_confirm ? reminder_task->request_id : reminder_task->task_ids[0]);
             release_reminder(true);
             return;
         }
@@ -808,18 +834,24 @@ static void poll_reminder(void)
         return;
     }
     if (!d3_preconnect_ready || ws_service_get_state() != WS_STATE_PRECONNECTED) {
-        bool is_transfer = reminder_task->join_ticket[0] != 0;
+        bool is_confirm = reminder_task->kind == DEVICE_DELIVERY_TRANSFER_CONFIRM;
+        bool is_transfer = reminder_task->kind == DEVICE_DELIVERY_TRANSFER;
         ESP_LOGW(TAG, "%s dropped: D3 preconnect unavailable%s",
-                 is_transfer ? "Transfer" : "Task notification",
-                 is_transfer ? "; ticket not replayed" : "");
-        device_mqtt_service_report_inbound_failure(reminder_task,
-                                                    is_transfer ? "transfer_preconnect_unavailable" :
-                                                                  "task_preconnect_unavailable",
-                                                    !is_transfer);
+                 is_confirm ? "Transfer confirm" : is_transfer ? "Transfer" : "Task notification",
+                 (is_confirm || is_transfer) ? "; one-time request not replayed" : "");
+        if (!is_confirm) {
+            device_mqtt_service_report_inbound_failure(reminder_task,
+                                                        is_transfer ? "transfer_preconnect_unavailable" :
+                                                                      "task_preconnect_unavailable",
+                                                        !is_transfer);
+        }
         release_reminder(true);
         return;
     }
-    ESP_LOGI(TAG, "Task notification wakes full-duplex session: count=%u", reminder_task->count);
+    ESP_LOGI(TAG, "%s wakes full-duplex session: count=%u",
+             reminder_task->kind == DEVICE_DELIVERY_TRANSFER_CONFIRM ? "Transfer confirm notification" :
+             reminder_task->kind == DEVICE_DELIVERY_TRANSFER ? "Transfer notification" : "Task notification",
+             reminder_task->count);
     start_conversation("MQTT notification");
     if (!session_requested) release_reminder(false);
 }

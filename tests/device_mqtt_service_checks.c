@@ -459,6 +459,41 @@ int main(void)
     release(tasks,true); CHECK(worker->pending.count==1);
     tasks=claim(); release(tasks,true);
     connect_ok();
+    /* ADR-0047：transfer_confirm 不落待处理队列，一次性交付主任务；释放后不改 pending。 */
+    {
+        const char *confirm = "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\","
+            "\"caller_display\":\"13800138000\",\"timeout_sec\":20}";
+        device_mqtt_service_set_dispatch_allowed(true);
+        mock_event_t ce={.topic=config.mqtt.subscribe_topic,
+            .topic_len=(int)strlen(config.mqtt.subscribe_topic),.qos=1,
+            .data=(char *)confirm,.data_len=(int)strlen(confirm),
+            .total_data_len=(int)strlen(confirm)};
+        mqtt_event(worker,0,MQTT_EVENT_DATA,&ce); step();
+        CHECK(worker->pending.count==0 && worker->active!=NULL && acks==0);
+        device_mqtt_delivery_t *confirm_delivery=device_mqtt_service_take_tasks();
+        CHECK(confirm_delivery!=NULL);
+        CHECK(confirm_delivery->kind==DEVICE_DELIVERY_TRANSFER_CONFIRM);
+        CHECK(confirm_delivery->count==0 && !strcmp(confirm_delivery->request_id,"req-1"));
+        CHECK(!strcmp(confirm_delivery->caller_display,"13800138000") &&
+              confirm_delivery->timeout_sec==20);
+        device_mqtt_service_set_dispatch_allowed(false);
+        device_mqtt_service_release_tasks(confirm_delivery,true); step();
+        CHECK(worker->active==NULL && worker->pending.count==0 && acks==0);
+    }
+    /* 会话中（app_state 活跃通话）收到新的确认通知直接丢弃，不打断当前会话。 */
+    {
+        app_state_set(APP_STATE_LISTENING);
+        const char *confirm = "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-busy\"}";
+        device_mqtt_service_set_dispatch_allowed(true);
+        mock_event_t ce={.topic=config.mqtt.subscribe_topic,
+            .topic_len=(int)strlen(config.mqtt.subscribe_topic),.qos=1,
+            .data=(char *)confirm,.data_len=(int)strlen(confirm),
+            .total_data_len=(int)strlen(confirm)};
+        mqtt_event(worker,0,MQTT_EVENT_DATA,&ce); step();
+        CHECK(worker->active==NULL && !device_mqtt_service_take_tasks() && acks==0);
+        app_state_set(APP_STATE_WAIT_WAKE);
+        device_mqtt_service_set_dispatch_allowed(false); step();
+    }
     for(unsigned i=1;i<=5;++i) {
         signal_event(MQTT_EVENT_ERROR,0,5); CHECK(worker->retry.auth_failures==i && worker->retry.blocked==(i==5));
         signal_event(MQTT_EVENT_DISCONNECTED,0,0); CHECK(worker->retry.auth_failures==i);

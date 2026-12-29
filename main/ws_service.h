@@ -94,6 +94,9 @@ esp_err_t ws_service_prepare_reminder(const char *device_id,
 /** 转接：首条 auth 携带 join_ticket 加入既有房间；票据只使用一次。 */
 esp_err_t ws_service_prepare_transfer(const char *device_id, const char *join_ticket);
 
+/** ADR-0047 确认会话：首条 auth 只带 request_id，用途由服务端裁决；一次性使用不重放。 */
+esp_err_t ws_service_prepare_transfer_confirm(const char *device_id, const char *request_id);
+
 /** Generic JSON text send (for future protocol extensions). */
 esp_err_t ws_service_send_json(const char *json_str);
 

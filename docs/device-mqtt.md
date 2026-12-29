@@ -73,14 +73,33 @@ MQTT 的协议 PUBACK 与原来的业务播放结果 ACK 是两件事；前者�
 - 队列有界；满时日志提示，既有通知仍可继续交接，不扩大缓存。
 - 收到通知先保存，保存成功才交给主任务。NVS 写失败每 5 秒重试，不改动其他用户配置。
 
-## 转接通知（另一个主题）
+## 转设备与接听确认通知（复用 `/task`）
 
-2026-11-22 新增：通话中有人点名这台设备时，平台会往**另一个主题**
-`devices/{id}/transfer` 发一条通知，设备拿通知里的房间票据连 WS，
-**加入客户正在通话的那个房间**。
+ADR-0047 起，平台不再新增 `/transfer` 主题：转设备与提醒共用
+`devices/{device_id}/task`，由 `kind` 区分。
 
-⚠️ 这条通知**不是**提醒：不播内容、不回 ACK，流程见
-[转设备：下行呼入通知与房间票据握手](device-transfer.md)。
+- `kind=transfer_confirm`（新固件主路径）：载荷只带 `request_id`、`caller_display`
+  与确认会话参数（如 `timeout_sec`），**不预带 `join_ticket`**。设备从
+  `PRECONNECTED` D3 WS 激活会话，首条 auth 只带 `request_id`：
+
+  ```json
+  {
+    "type": "auth",
+    "api_key": "<HTTP握手返回的websocket.token>",
+    "device_id": "<本设备号>",
+    "request_id": "<平台下发的 request_id>"
+  }
+  ```
+
+  用途由 device-server 校验未决记录后裁决为 `transfer_confirm`，设备不得自报
+  `session_purpose`。确认智能体播固定文案并采集答复，20 秒超时由服务端判定；
+  固件不跑本地计时器、不本地 TTS，只响应服务端 `session.closed` 回待唤醒。
+  确认通过后的原地换房由网关完成，全程不断设备 WS，也不向设备发 `session.closed`。
+  会话中收到新的 `kind=transfer_confirm` 直接丢弃，不打断当前会话。
+- `kind=transfer`（旧路径）：仅在平台回滚窗口内保留，行为见
+  [转设备：下行呼入通知与房间票据握手](device-transfer.md)。
+
+⚠️ 这两种通知**都不是**提醒：不播内容、不回业务 ACK。
 
 ## 语音会话
 

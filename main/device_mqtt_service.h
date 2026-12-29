@@ -18,12 +18,22 @@ void device_mqtt_service_set_network_active(bool active);
 void device_mqtt_service_on_wake(void);
 /* ADR-0047：会话开始/结束立即上报一次 call_state，周期心跳仍带当前值。 */
 void device_mqtt_service_on_conversation_state_changed(void);
+typedef enum {
+    DEVICE_DELIVERY_TASK = 0,             /* 提醒批次，参与 NVS 待处理队列 */
+    DEVICE_DELIVERY_TRANSFER = 1,         /* 旧 kind=transfer，一次性，不落待处理队列 */
+    DEVICE_DELIVERY_TRANSFER_CONFIRM = 2, /* ADR-0047 确认会话，一次性，不落待处理队列 */
+} device_mqtt_delivery_kind_t;
+
 typedef struct {
+    device_mqtt_delivery_kind_t kind;
     char device_id[65];
     unsigned count;
     char task_ids[DEVICE_TASK_QUEUE_SIZE][DEVICE_TASK_ID_MAX + 1];
     char join_ticket[DEVICE_TASK_TICKET_MAX + 1];
     char jti[128];
+    char request_id[DEVICE_TASK_REQUEST_ID_MAX + 1];
+    char caller_display[DEVICE_TASK_CALLER_DISPLAY_MAX + 1];
+    unsigned timeout_sec;
 } device_mqtt_delivery_t;
 /* worker 保存通知后供主任务领取；返回对象必须恰好 release 一次。
  * handled=true：已有鉴权会话接管，或用户明确取消，消费本地通知；

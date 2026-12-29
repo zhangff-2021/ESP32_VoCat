@@ -9,14 +9,26 @@
 #define DEVICE_TASK_ID_MAX 128u
 #define DEVICE_TASK_QUEUE_SIZE 8u
 #define DEVICE_TASK_TICKET_MAX 1024u
+#define DEVICE_TASK_REQUEST_ID_MAX 128u
+#define DEVICE_TASK_CALLER_DISPLAY_MAX 128u
 #define DEVICE_OTA_ID_MAX 64u
 #define DEVICE_OTA_VERSION_MAX 64u
 #define DEVICE_OTA_SHA256_HEX_LEN 64u
 
+typedef enum {
+    DEVICE_TASK_KIND_REMINDER = 0,
+    DEVICE_TASK_KIND_TRANSFER = 1,          /* 旧 kind=transfer，回滚窗口内保留 */
+    DEVICE_TASK_KIND_TRANSFER_CONFIRM = 2,  /* ADR-0047：设备接听确认会话 */
+} device_task_kind_t;
+
 typedef struct {
+    device_task_kind_t kind;
     char id[DEVICE_TASK_ID_MAX + 1];
     char join_ticket[DEVICE_TASK_TICKET_MAX + 1];
     char jti[128];
+    char request_id[DEVICE_TASK_REQUEST_ID_MAX + 1];
+    char caller_display[DEVICE_TASK_CALLER_DISPLAY_MAX + 1];
+    unsigned timeout_sec; /* 确认会话参数，仅供日志/排查，固件不据此计时。 */
 } device_mqtt_task_t;
 
 typedef struct {

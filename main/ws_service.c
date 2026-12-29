@@ -51,6 +51,9 @@ static size_t reminder_task_count;
 static char transfer_device_id[65];
 static char transfer_join_ticket[PROTO_TRANSFER_TICKET_MAX + 1];
 static bool transfer_prepared;
+static char transfer_confirm_device_id[65];
+static char transfer_confirm_request_id[PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX + 1];
+static bool transfer_confirm_prepared;
 typedef struct {
     uint8_t *data;
     size_t len;
@@ -544,7 +547,9 @@ esp_err_t ws_service_authenticate(void)
     const char *token = credentials->token;
     log_auth_token_fingerprint(token, credentials_from_handshake ?
                               "HTTP/handshake/websocket.token" : "NVS/korvo_cfg/acos_token");
+    bool confirm_session = transfer_confirm_prepared;
     size_t capacity = transfer_prepared ? PROTO_TRANSFER_AUTH_FRAME_SIZE :
+                      transfer_confirm_prepared ? PROTO_TRANSFER_CONFIRM_AUTH_FRAME_SIZE :
                       reminder_task_count ? PROTO_REMINDER_AUTH_FRAME_SIZE : strlen(token) * 6 + 32;
     char *auth = heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!auth) return ESP_ERR_NO_MEM;
@@ -558,6 +563,14 @@ esp_err_t ws_service_authenticate(void)
         transfer_prepared = false;
         len = proto_build_transfer_auth_frame(auth, capacity, token, transfer_device_id, ticket);
         memset(ticket, 0, sizeof(ticket));
+    } else if (transfer_confirm_prepared) {
+        char request_id[PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX + 1];
+        snprintf(request_id, sizeof(request_id), "%s", transfer_confirm_request_id);
+        memset(transfer_confirm_request_id, 0, sizeof(transfer_confirm_request_id));
+        transfer_confirm_prepared = false;
+        len = proto_build_transfer_confirm_auth_frame(auth, capacity, token,
+                                                      transfer_confirm_device_id, request_id);
+        memset(request_id, 0, sizeof(request_id));
     } else if (reminder_task_count) {
         len = proto_build_reminder_auth_frame(auth, capacity, token, reminder_device_id, ids, reminder_task_count);
     } else {
@@ -568,6 +581,9 @@ esp_err_t ws_service_authenticate(void)
     if (err == ESP_OK && reminder_task_count)
         ESP_LOGI(TAG, "Reminder auth sent: device_id=%s task_count=%u (token redacted)",
                  reminder_device_id, (unsigned)reminder_task_count);
+    else if (err == ESP_OK && confirm_session)
+        ESP_LOGI(TAG, "Transfer confirm auth sent: device_id=%s (request_id redacted)",
+                 transfer_confirm_device_id);
     volatile char *wipe = auth;
     for (size_t i = 0; i < capacity; ++i) wipe[i] = 0;
     free(auth);
@@ -576,7 +592,8 @@ esp_err_t ws_service_authenticate(void)
 
 esp_err_t ws_service_preconnect(void)
 {
-    if (!client || !credentials || state != WS_STATE_AUTHING || reminder_task_count)
+    if (!client || !credentials || state != WS_STATE_AUTHING ||
+        reminder_task_count || transfer_prepared || transfer_confirm_prepared)
         return ESP_ERR_INVALID_STATE;
     if (preconnect_auth_sent) return ESP_ERR_INVALID_STATE;
     const char *token = credentials->token;
@@ -637,6 +654,9 @@ esp_err_t ws_service_disconnect(void)
     transfer_device_id[0] = 0;
     memset(transfer_join_ticket, 0, sizeof(transfer_join_ticket));
     transfer_prepared = false;
+    transfer_confirm_device_id[0] = 0;
+    memset(transfer_confirm_request_id, 0, sizeof(transfer_confirm_request_id));
+    transfer_confirm_prepared = false;
     played_frames = 0;
     audio_out_stop();
     xSemaphoreGive(playback_lock);
@@ -715,7 +735,8 @@ esp_err_t ws_service_prepare_reminder(const char *device_id,
     }
     xSemaphoreTake(playback_lock, portMAX_DELAY);
     if ((state != WS_STATE_DISCONNECTED && state != WS_STATE_PRECONNECTED) ||
-        (state == WS_STATE_DISCONNECTED && client_started) || reminder_task_count || transfer_prepared) {
+        (state == WS_STATE_DISCONNECTED && client_started) || reminder_task_count || transfer_prepared ||
+        transfer_confirm_prepared) {
         xSemaphoreGive(playback_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -736,7 +757,7 @@ esp_err_t ws_service_prepare_transfer(const char *device_id, const char *join_ti
     xSemaphoreTake(playback_lock, portMAX_DELAY);
     if ((state != WS_STATE_DISCONNECTED && state != WS_STATE_PRECONNECTED) ||
         (state == WS_STATE_DISCONNECTED && client_started) ||
-        reminder_task_count || transfer_prepared) {
+        reminder_task_count || transfer_prepared || transfer_confirm_prepared) {
         xSemaphoreGive(playback_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -745,5 +766,28 @@ esp_err_t ws_service_prepare_transfer(const char *device_id, const char *join_ti
     transfer_prepared = true;
     xSemaphoreGive(playback_lock);
     ESP_LOGI(TAG, "Transfer WebSocket auth prepared: ticket redacted");
+    return ESP_OK;
+}
+
+esp_err_t ws_service_prepare_transfer_confirm(const char *device_id, const char *request_id)
+{
+    if (!device_id || !device_id[0] || strlen(device_id) >= sizeof(transfer_confirm_device_id) ||
+        !request_id || !request_id[0] ||
+        strlen(request_id) > PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX)
+        return ESP_ERR_INVALID_ARG;
+    for (const unsigned char *p = (const unsigned char *)request_id; *p; ++p)
+        if (*p < 0x21 || *p == 0x7f) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(playback_lock, portMAX_DELAY);
+    if ((state != WS_STATE_DISCONNECTED && state != WS_STATE_PRECONNECTED) ||
+        (state == WS_STATE_DISCONNECTED && client_started) ||
+        reminder_task_count || transfer_prepared || transfer_confirm_prepared) {
+        xSemaphoreGive(playback_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    snprintf(transfer_confirm_device_id, sizeof(transfer_confirm_device_id), "%s", device_id);
+    snprintf(transfer_confirm_request_id, sizeof(transfer_confirm_request_id), "%s", request_id);
+    transfer_confirm_prepared = true;
+    xSemaphoreGive(playback_lock);
+    ESP_LOGI(TAG, "Transfer confirm WebSocket auth prepared: request_id redacted");
     return ESP_OK;
 }

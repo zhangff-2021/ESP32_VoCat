@@ -58,6 +58,11 @@ static unsigned creates, stops, connects, recoveries, ends;
 static char sent[PROTO_REMINDER_AUTH_FRAME_SIZE], source_name[80], configured_url[PROTO_WS_URL_MAX + 1];
 static size_t reminder_task_count;
 static char reminder_device_id[65], reminder_task_ids[PROTO_REMINDER_TASK_IDS_MAX][129];
+static char transfer_device_id[65], transfer_join_ticket[PROTO_TRANSFER_TICKET_MAX + 1];
+static bool transfer_prepared;
+static char transfer_confirm_device_id[65];
+static char transfer_confirm_request_id[PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX + 1];
+static bool transfer_confirm_prepared;
 static void *heap_caps_calloc(size_t count, size_t size, int caps)
 { (void)caps; return fail_alloc ? NULL : calloc(count, size); }
 static void *heap_caps_malloc(size_t size, int caps)
@@ -82,13 +87,23 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t handle, const c
 #include "ws_service.c.inc"
 
 static bool session_requested, voice_auth_refresh_used, awaiting_voice_auth, waiting_for_credentials;
-static bool cleanup_pending;
+static bool cleanup_pending, transfer_session_requested;
 static device_mqtt_delivery_t *reminder_task;
+static bool prepare_transfer_once(void) { return false; }
+static void prepare_reminder_once(void) {}
 esp_err_t ws_service_prepare_reminder(const char *device_id, const char *const *ids, size_t count)
 {
     CHECK(count>0 && count<=PROTO_REMINDER_TASK_IDS_MAX && !client_started);
     strcpy(reminder_device_id,device_id); reminder_task_count=count;
     for(size_t i=0;i<count;++i) strcpy(reminder_task_ids[i],ids[i]);
+    return ESP_OK;
+}
+esp_err_t ws_service_prepare_transfer_confirm(const char *device_id, const char *request_id)
+{
+    CHECK(device_id && device_id[0] && request_id && request_id[0] && !client_started);
+    snprintf(transfer_confirm_device_id, sizeof(transfer_confirm_device_id), "%s", device_id);
+    snprintf(transfer_confirm_request_id, sizeof(transfer_confirm_request_id), "%s", request_id);
+    transfer_confirm_prepared = true;
     return ESP_OK;
 }
 static int64_t retry_at_ms, auth_deadline_ms;
@@ -213,6 +228,25 @@ static void builder_checks(void)
         "jwt-token", "dev-123", "v1.payload.sig"));
     CHECK(!proto_build_transfer_auth_frame(transfer_buffer, sizeof(transfer_buffer),
         "jwt-token", "dev-123", ""));
+    char confirm_buffer[PROTO_TRANSFER_CONFIRM_AUTH_FRAME_SIZE];
+    size_t confirm_length = proto_build_transfer_confirm_auth_frame(confirm_buffer,
+        sizeof(confirm_buffer), "jwt-token", "dev-123", "req-1");
+    CHECK(confirm_length == strlen(confirm_buffer) && confirm_length > 0);
+    cJSON *confirm = cJSON_Parse(confirm_buffer); CHECK(confirm != NULL);
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm, "type")->valuestring, "auth"));
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm, "api_key")->valuestring, "jwt-token"));
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm, "device_id")->valuestring, "dev-123"));
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm, "request_id")->valuestring, "req-1"));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(confirm, "join_ticket"));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(confirm, "session_purpose"));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(confirm, "task_ids"));
+    cJSON_Delete(confirm);
+    CHECK(!proto_build_transfer_confirm_auth_frame(confirm_buffer, sizeof(confirm_buffer),
+        "jwt-token", "dev-123", ""));
+    CHECK(!proto_build_transfer_confirm_auth_frame(confirm_buffer, sizeof(confirm_buffer),
+        "jwt-token", "dev-123", "req 1"));
+    CHECK(!proto_build_transfer_confirm_auth_frame(confirm_buffer, sizeof(confirm_buffer),
+        "jwt-token", "", "req-1"));
     CHECK(proto_parse_json("{\"type\":\"error\",\"code\":2000}", &msg) == PROTO_OK);
     CHECK(proto_is_auth_error(&msg));
     CHECK(proto_parse_json("{\"type\":\"error\",\"error\":{\"code\":\"token_expired\"}}", &msg) == PROTO_OK);
@@ -250,6 +284,15 @@ static void connection_checks(void)
     CHECK(strcmp(cJSON_GetObjectItemCaseSensitive(json, "api_key")->valuestring, "device-test-only") == 0);
     CHECK(!cJSON_GetObjectItemCaseSensitive(json, "token"));
     cJSON_Delete(json);
+    state = WS_STATE_PRECONNECTED;
+    CHECK(ws_service_prepare_transfer_confirm("dev-123", "req-1") == ESP_OK);
+    CHECK(ws_service_activate_preconnect() == ESP_OK);
+    cJSON *confirm_auth = cJSON_Parse(sent); CHECK(confirm_auth != NULL);
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm_auth, "request_id")->valuestring, "req-1"));
+    CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(confirm_auth, "device_id")->valuestring, "dev-123"));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(confirm_auth, "join_ticket"));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(confirm_auth, "session_purpose"));
+    cJSON_Delete(confirm_auth);
     state = WS_STATE_AUTHING; CHECK(ws_service_preconnect() == ESP_OK);
     cJSON *preconnect_frame = cJSON_Parse(sent); CHECK(preconnect_frame != NULL);
     CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(preconnect_frame, "preconnect")));

@@ -75,6 +75,14 @@ static bool task_id_valid(const char *id)
     return true;
 }
 
+static bool request_id_valid(const char *id)
+{
+    if (!id || !*id || strlen(id) > DEVICE_TASK_REQUEST_ID_MAX) return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
+        if (*p < 0x21 || *p == 0x7f) return false;
+    return true;
+}
+
 static bool json_flat(const char *json, size_t length)
 {
     if (!json || !length || length > DEVICE_TASK_PAYLOAD_MAX) return false;
@@ -108,9 +116,11 @@ bool device_mqtt_parse_task(const char *json, size_t length, device_mqtt_task_t 
     const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
     bool transfer_kind = kind && cJSON_IsString(kind) &&
                          !strcmp(kind->valuestring, "transfer");
+    bool confirm_kind = kind && cJSON_IsString(kind) &&
+                        !strcmp(kind->valuestring, "transfer_confirm");
     for (const cJSON *field = root->child; ok && field; field = field->next) {
-        /* 平台转接载荷带数字型 timeout_sec；提醒载荷必须全字段是字符串。 */
-        bool numeric_allowed = transfer_kind && field->string &&
+        /* 平台转接/确认载荷带数字型 timeout_sec；提醒载荷必须全字段是字符串。 */
+        bool numeric_allowed = (transfer_kind || confirm_kind) && field->string &&
             !strcmp(field->string, "timeout_sec") && cJSON_IsNumber(field);
         if (!cJSON_IsString(field) && !numeric_allowed) { ok = false; break; }
         for (const cJSON *other = field->next; other; other = other->next)
@@ -127,6 +137,7 @@ bool device_mqtt_parse_task(const char *json, size_t length, device_mqtt_task_t 
              strlen(id->valuestring) <= DEVICE_TASK_ID_MAX &&
              cJSON_IsString(ticket) && join_ticket_shape_valid(ticket->valuestring);
         if (ok) {
+            task->kind = DEVICE_TASK_KIND_TRANSFER;
             strcpy(task->id, id->valuestring);
             strcpy(task->join_ticket, ticket->valuestring);
             if (jti && cJSON_IsString(jti) && jti->valuestring[0] &&
@@ -136,12 +147,31 @@ bool device_mqtt_parse_task(const char *json, size_t length, device_mqtt_task_t 
                 ok = false;
             }
         }
+    } else if (confirm_kind) {
+        const cJSON *request = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+        const cJSON *caller = cJSON_GetObjectItemCaseSensitive(root, "caller_display");
+        const cJSON *timeout = cJSON_GetObjectItemCaseSensitive(root, "timeout_sec");
+        ok = ok && cJSON_IsString(request) && request_id_valid(request->valuestring) &&
+             !cJSON_GetObjectItemCaseSensitive(root, "join_ticket") &&
+             (!caller || (cJSON_IsString(caller) &&
+                          strlen(caller->valuestring) <= DEVICE_TASK_CALLER_DISPLAY_MAX)) &&
+             (!timeout || (cJSON_IsNumber(timeout) && timeout->valuedouble >= 0 &&
+                           timeout->valuedouble <= 600));
+        if (ok) {
+            task->kind = DEVICE_TASK_KIND_TRANSFER_CONFIRM;
+            strcpy(task->request_id, request->valuestring);
+            if (caller) strcpy(task->caller_display, caller->valuestring);
+            if (timeout) task->timeout_sec = (unsigned)timeout->valuedouble;
+        }
     } else {
         ok = ok && cJSON_IsString(id) && task_id_valid(id->valuestring) &&
              cJSON_IsString(kind) && !strcmp(kind->valuestring, "reminder") &&
              cJSON_IsString(content) && content->valuestring[0] &&
              cJSON_IsString(fire) && device_handshake_parse_time(fire->valuestring, &unused_time);
-        if (ok) strcpy(task->id, id->valuestring);
+        if (ok) {
+            task->kind = DEVICE_TASK_KIND_REMINDER;
+            strcpy(task->id, id->valuestring);
+        }
     }
     cJSON_Delete(root);
     if (!ok) memset(task, 0, sizeof(*task));

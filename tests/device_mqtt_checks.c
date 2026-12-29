@@ -14,6 +14,8 @@ static const char *platform_transfer = "{\"kind\":\"transfer\",\"transfer_id\":\
     "\"join_ticket\":\"v2.eyJqIjoiam9pbi1qdGktMiJ9.sig\","
     "\"jti\":\"join-jti-2\",\"expires_at\":\"2026-11-27T02:00:00.000Z\","
     "\"timeout_sec\":30}";
+static const char *transfer_confirm = "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\","
+    "\"caller_display\":\"13800138000\",\"timeout_sec\":20}";
 
 static void parser_checks(void)
 {
@@ -28,7 +30,7 @@ static void parser_checks(void)
     CHECK(!device_mqtt_parse_ota_available(message, strlen(message), &ota));
     CHECK(!device_mqtt_parse_ota_available(ota_payload, 10, &ota));
     CHECK(device_mqtt_parse_task(message, strlen(message), &task));
-    CHECK(!strcmp(task.id, "42"));
+    CHECK(!strcmp(task.id, "42") && task.kind == DEVICE_TASK_KIND_REMINDER);
     /* 迟到、转义内容和 Unicode 文本可接受，只保留任务 ID。 */
     const char *invalid[] = { "", "{}", "[]", "null", "{\"a\":{}}", "{\"a\":[]}",
         "{\"content\":\"bad\\u0000text\"}", "{\"task_id\":\"a\",\"task_id\":\"b\"}",
@@ -39,6 +41,7 @@ static void parser_checks(void)
     for (size_t n = 0; n < strlen(message); ++n) CHECK(!device_mqtt_parse_task(message, n, &task));
     CHECK(!device_mqtt_parse_task(message, DEVICE_TASK_PAYLOAD_MAX + 1, &task));
     CHECK(device_mqtt_parse_task(transfer, strlen(transfer), &task));
+    CHECK(task.kind == DEVICE_TASK_KIND_TRANSFER);
     CHECK(!strcmp(task.id, "tr-1") && !strcmp(task.join_ticket, "v2.eyJqIjoiam9pbi1qdGktMSJ9.sig"));
     CHECK(!strcmp(task.jti, "join-jti-1"));
     CHECK(device_mqtt_parse_task(platform_transfer, strlen(platform_transfer), &task));
@@ -47,6 +50,33 @@ static void parser_checks(void)
     const char *invalid_transfer = "{\"task_id\":\"tr-1\",\"kind\":\"transfer\","
         "\"join_ticket\":\"bad.payload.sig\"}";
     CHECK(!device_mqtt_parse_task(invalid_transfer, strlen(invalid_transfer), &task));
+    /* ADR-0047：确认会话不需要 join_ticket，只读取 request_id、来电显示与确认会话参数。 */
+    CHECK(device_mqtt_parse_task(transfer_confirm, strlen(transfer_confirm), &task));
+    CHECK(task.kind == DEVICE_TASK_KIND_TRANSFER_CONFIRM);
+    CHECK(!strcmp(task.request_id, "req-1") && !strcmp(task.caller_display, "13800138000"));
+    CHECK(task.timeout_sec == 20 && !task.join_ticket[0] && !task.id[0]);
+    const char *confirm_minimal = "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-2\"}";
+    CHECK(device_mqtt_parse_task(confirm_minimal, strlen(confirm_minimal), &task));
+    CHECK(task.kind == DEVICE_TASK_KIND_TRANSFER_CONFIRM && !strcmp(task.request_id, "req-2"));
+    CHECK(!task.caller_display[0] && task.timeout_sec == 0);
+    const char *invalid_confirm[] = {
+        "{\"kind\":\"transfer_confirm\"}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"\"}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req 1\"}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req\\u0001x\"}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\",\"timeout_sec\":\"20\"}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\",\"timeout_sec\":-1}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\",\"caller_display\":42}",
+        "{\"kind\":\"transfer_confirm\",\"request_id\":\"req-1\","
+        "\"join_ticket\":\"v2.eyJqIjoieCJ9.sig\"}",
+    };
+    for (unsigned i = 0; i < sizeof(invalid_confirm) / sizeof(invalid_confirm[0]); ++i)
+        CHECK(!device_mqtt_parse_task(invalid_confirm[i], strlen(invalid_confirm[i]), &task));
+    char long_id[160], long_request[300];
+    memset(long_id, 'a', 129); long_id[129] = 0;
+    snprintf(long_request, sizeof(long_request),
+             "{\"kind\":\"transfer_confirm\",\"request_id\":\"%s\"}", long_id);
+    CHECK(!device_mqtt_parse_task(long_request, strlen(long_request), &task));
     const char *legacy_transfer = "{\"kind\":\"transfer\",\"transfer_id\":\"tr-1\","
         "\"room_name\":\"gw-1\",\"ticket\":\"v2.payload.sig\","
         "\"expires_at\":\"2026-11-22T03:12:40.000Z\",\"timeout_sec\":30}";

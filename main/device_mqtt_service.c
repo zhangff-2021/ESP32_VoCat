@@ -322,7 +322,8 @@ static void consume_result(mqtt_worker_t *w)
     device_mqtt_delivery_t *tasks = event.tasks;
     /* 批次始终是队首快照；同 ID 的后续通知也必须保留，重复业务由平台处理。
      * 身份切换后旧对象不得删除新身份的通知（包括 A -> B -> A）。 */
-    if (w->storage_ready && w->active_identity_serial == w->identity_serial &&
+    if (w->storage_ready && tasks->kind == DEVICE_DELIVERY_TASK &&
+        w->active_identity_serial == w->identity_serial &&
         !strcmp(tasks->device_id, w->pending.device_id)) {
         if (event.handled) {
             configASSERT(tasks->count <= w->pending.count);
@@ -367,6 +368,40 @@ static void consume_task(mqtt_worker_t *w, char *payload)
         free(message);
         return;
     }
+    if (message->kind == DEVICE_TASK_KIND_TRANSFER_CONFIRM) {
+        if (w->pending.count || w->active || w->dispatch_paused ||
+            device_transfer_has_active_call()) {
+            ESP_LOGW(TAG, "Transfer confirm ignored: busy or session active request_id=%s",
+                     message->request_id);
+            free(message);
+            return;
+        }
+        device_mqtt_delivery_t *delivery = device_handshake_alloc(sizeof(*delivery));
+        if (!delivery) {
+            ESP_LOGE(TAG, "Transfer confirm dropped: out of memory request_id=%s",
+                     message->request_id);
+            free(message);
+            return;
+        }
+        delivery->kind = DEVICE_DELIVERY_TRANSFER_CONFIRM;
+        snprintf(delivery->device_id, sizeof(delivery->device_id), "%s",
+                 w->settings.config.username);
+        delivery->count = 0;
+        strcpy(delivery->request_id, message->request_id);
+        strcpy(delivery->caller_display, message->caller_display);
+        delivery->timeout_sec = message->timeout_sec;
+        if (xQueueSend(s_ready, &delivery, 0) != pdTRUE) {
+            free(delivery);
+            ESP_LOGW(TAG, "Transfer confirm dropped: handoff queue full request_id=%s",
+                     message->request_id);
+            free(message);
+            return;
+        }
+        w->active = delivery;
+        ESP_LOGI(TAG, "Transfer confirm notification ready: request_id=%s", message->request_id);
+        free(message);
+        return;
+    }
     if (message->join_ticket[0]) {
         if (w->pending.count || w->active || w->dispatch_paused) {
             ESP_LOGW(TAG, "Transfer ignored: pending reminders must be handed off first id=%s",
@@ -382,6 +417,7 @@ static void consume_task(mqtt_worker_t *w, char *payload)
         }
         snprintf(delivery->device_id, sizeof(delivery->device_id), "%s",
                  w->settings.config.username);
+        delivery->kind = DEVICE_DELIVERY_TRANSFER;
         delivery->count = 1;
         strcpy(delivery->task_ids[0], message->id);
         strcpy(delivery->join_ticket, message->join_ticket);
@@ -392,6 +428,7 @@ static void consume_task(mqtt_worker_t *w, char *payload)
             free(message);
             return;
         }
+        w->active = delivery;
         ESP_LOGI(TAG, "Transfer notification ready: id=%s", message->id);
         free(message);
         return;

@@ -13,6 +13,35 @@
 与 `docs/adr/0037-multi-party-transfer-first-answered-wins.md`（ADR-0037，多方转接）。
 ⚠️ 本工程工单在 livekit 仓 `.scratch/transfer-to-device/issues/07-firmware-transfer-support.md`。
 
+## ADR-0047：`kind=transfer_confirm` 确认会话（当前主路径）
+
+平台经 `devices/{device_id}/task` 下发：
+
+```json
+{
+  "kind": "transfer_confirm",
+  "request_id": "req-20261228-0001",
+  "caller_display": "13800138000",
+  "timeout_sec": 20
+}
+```
+
+- `request_id` 必填，不透明字符串，最长 128 字节；`caller_display` 可选（最长 128 字节），
+  仅用于日志/排查，设备不播报；`timeout_sec` 可选，仅作确认会话参数，固件不据此计时。
+- 不带 `join_ticket`；带 `join_ticket` 的 `transfer_confirm` 按非法报文拒收。
+- 收到后从 `PRECONNECTED` D3 WS 激活会话，首条 auth 只带 `request_id`（不带
+  `join_ticket` / `task_ids` / `session_purpose`），由 device-server 校验未决记录后
+  裁决 `session_purpose=transfer_confirm` 与确认智能体；伪造、过期、已消费或不属于
+  本设备的 `request_id` 会在服务端被拒，设备收到鉴权失败后直接结束、不重放。
+- 设备不本地 TTS、不念 `request_id`/房间名；收到 `__proxy_connected__` 后按普通全双工
+  会话连续上行麦克风。20 秒超时、拒绝、断开均由服务端状态机判定，服务端下发
+  `session.closed` 后设备结束会话回待唤醒；固件不自行跑计时器、不重放一次性请求。
+- 确认通过后由网关原地换房（设备 WS 与上行不断、不回 `WAIT_WAKE`），固件无需处理换房事件。
+- 当前会话进行中收到新的 `kind=transfer_confirm` 时丢弃且不打断当前会话，由平台按设备状态与
+  `request_id` 幂等拦截。
+- 版本 `1.3.0-adr0047-v1` 起支持；status 同时上报 `supports_transfer_confirm` 与
+  `supports_call_state_v3`。
+
 ## 这条通知是什么
 
 通话中有人说「转前台小智」时，平台给**那台设备**发一条 MQTT 通知，

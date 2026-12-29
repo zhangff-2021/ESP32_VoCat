@@ -282,6 +282,41 @@ size_t proto_build_transfer_auth_frame(char *buf, size_t buf_size, const char *t
     return length;
 }
 
+static bool transfer_confirm_request_id_valid(const char *id)
+{
+    if (!id || !*id || strlen(id) > PROTO_TRANSFER_CONFIRM_REQUEST_ID_MAX) return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
+        if (*p < 0x21 || *p == 0x7f) return false;
+    return true;
+}
+
+size_t proto_build_transfer_confirm_auth_frame(char *buf, size_t buf_size, const char *token,
+                                               const char *device_id, const char *request_id)
+{
+    if (!buf || !buf_size) return 0;
+    buf[0] = 0;
+    if (!token || !*token || strlen(token) > PROTO_AUTH_TOKEN_MAX ||
+        !device_id || !*device_id || strlen(device_id) > 64 ||
+        !transfer_confirm_request_id_valid(request_id)) return 0;
+    cJSON *root = cJSON_CreateObject();
+    bool ok = root &&
+        cJSON_AddStringToObject(root, "type", "auth") &&
+        cJSON_AddStringToObject(root, "api_key", token) &&
+        cJSON_AddStringToObject(root, "device_id", device_id) &&
+        cJSON_AddStringToObject(root, "request_id", request_id);
+    char *json = ok ? cJSON_PrintUnformatted(root) : NULL;
+    size_t length = json ? strlen(json) : 0;
+    if (!length || length >= buf_size) {
+        if (buf_size) buf[0] = 0;
+        length = 0;
+    } else {
+        memcpy(buf, json, length + 1);
+    }
+    cJSON_free(json);
+    cJSON_Delete(root);
+    return length;
+}
+
 size_t proto_build_input_audio_append(char *buf, size_t buf_size,
                                        const char *base64_audio,
                                        const char *event_id)
