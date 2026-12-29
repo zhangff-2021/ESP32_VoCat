@@ -27,6 +27,38 @@
 #ifndef DEVICE_MQTT_FORWARD_TASK_TO_WS
 #define DEVICE_MQTT_FORWARD_TASK_TO_WS 1
 #endif
+
+/* ADR-0047：仅 WAIT_WAKE 且无活跃会话报 idle；只有活跃通话报 in_call；
+ * 深睡/配网/WiFi/WS 连接中/ERROR/INIT 等省略 call_state（未知）。 */
+static bool device_transfer_supports_call_state_v3(const char *version)
+{
+    int major = 0, minor = 0, patch = 0;
+    if (version == NULL || sscanf(version, "%d.%d.%d", &major, &minor, &patch) != 3) return false;
+    if (major != 1) return major > 1;
+    if (minor != 3) return minor > 3;
+    return patch >= 0;
+}
+
+static bool device_transfer_has_active_call(void)
+{
+    app_state_t state = app_state_get();
+    return state == APP_STATE_LISTENING || state == APP_STATE_PLAYING ||
+           state == APP_STATE_WS_CONNECTING_WAKE;
+}
+
+static const char *device_transfer_call_state_value(void)
+{
+    app_state_t state = app_state_get();
+    if (state == APP_STATE_WAIT_WAKE) return "idle";
+    if (device_transfer_has_active_call()) return "in_call";
+    return NULL;
+}
+
+static bool device_transfer_supports_confirm(const char *version)
+{
+    return device_transfer_supports_call_state_v3(version);
+}
+
 #ifdef DEVICE_MQTT_HAS_CA
 extern const char mqtt_ca[] asm("_binary_device_mqtt_ca_pem_start");
 #endif
@@ -48,6 +80,7 @@ static SemaphoreHandle_t s_settings_lock;
 static QueueHandle_t s_control, s_rx, s_ready, s_results;
 static atomic_bool s_callback_overflow;
 static atomic_uint s_wake_serial;
+static atomic_bool s_status_dirty;
 static atomic_bool s_dispatch_allowed;
 static atomic_bool s_network_active;
 static bool s_started;
@@ -385,21 +418,29 @@ static void consume_task(mqtt_worker_t *w, char *payload)
 
 static void publish_status(mqtt_worker_t *w)
 {
-    if (!w->connected || now_ms() < w->next_status) return;
+    if (!w->connected) return;
     if (w->status_id >= 0) {
         if (now_ms() - w->status_sent_at >= 90000) connection_failed(w, 0);
         return; /* 至多一条待 PUBACK 的 status，断网不能无限堆积。 */
     }
+    bool dirty = atomic_exchange(&s_status_dirty, false);
+    if (!dirty && now_ms() < w->next_status) return;
     char ip[16] = {0}, payload[320];
     wifi_service_get_ip_str(ip, sizeof(ip));
+    const char *version = esp_app_get_description()->version;
+    const char *call_state = device_transfer_call_state_value();
+    bool supports_v3 = device_transfer_supports_call_state_v3(version);
+    bool supports_confirm = device_transfer_supports_confirm(version);
     cJSON *root = cJSON_CreateObject();
     if (!root) { w->next_status = now_ms() + 1000; return; }
-    bool ok = cJSON_AddStringToObject(root, "firmware_version", esp_app_get_description()->version) &&
+    bool ok = cJSON_AddStringToObject(root, "firmware_version", version) &&
         cJSON_AddStringToObject(root, "board", "esp-vocat-v1.2") &&
-        cJSON_AddStringToObject(root, "call_state", app_state_get() == APP_STATE_WAIT_WAKE ? "idle" : "in_call") &&
         cJSON_AddStringToObject(root, "ip", ip) &&
-        cJSON_AddNumberToObject(root, "rssi", wifi_service_get_rssi()) &&
-        cJSON_PrintPreallocated(root, payload, sizeof(payload), false);
+        cJSON_AddNumberToObject(root, "rssi", wifi_service_get_rssi());
+    if (ok && call_state != NULL) ok = cJSON_AddStringToObject(root, "call_state", call_state) != NULL;
+    if (ok && supports_v3) ok = cJSON_AddBoolToObject(root, "supports_call_state_v3", true) != NULL;
+    if (ok && supports_confirm) ok = cJSON_AddBoolToObject(root, "supports_transfer_confirm", true) != NULL;
+    if (ok) ok = cJSON_PrintPreallocated(root, payload, sizeof(payload), false);
     cJSON_Delete(root);
     int id = ok ? esp_mqtt_client_enqueue(w->client, w->settings.config.publish_topic,
                                          payload, 0, 1, 0, true) : -1;
@@ -410,7 +451,15 @@ static void publish_status(mqtt_worker_t *w)
         /* 只在周期上报时记录，不打印凭据或业务正文。enqueue 成功不代表 broker 已接收。 */
         ESP_LOGI(TAG, "Status queued: msg_id=%d topic=%s; awaiting PUBACK", id,
                  w->settings.config.publish_topic);
-    } else w->next_status = now_ms() + 1000;
+    } else {
+        atomic_store(&s_status_dirty, true);
+        w->next_status = now_ms() + 1000;
+    }
+}
+
+void device_mqtt_service_on_conversation_state_changed(void)
+{
+    atomic_store(&s_status_dirty, true);
 }
 
 static void consume_notice(mqtt_worker_t *w, const mqtt_notice_t *event)

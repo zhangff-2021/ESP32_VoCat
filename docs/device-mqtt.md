@@ -30,12 +30,24 @@ QoS 1、retain=false，最多一条状态等待 PUBACK。
 
 ```json
 {
-  "firmware_version": "1.0.0-vocat",
+  "firmware_version": "1.3.0-adr0047-v1",
   "board": "esp-vocat-v1.2",
+  "call_state": "idle",
+  "supports_transfer_confirm": true,
+  "supports_call_state_v3": true,
   "ip": "192.168.1.23",
   "rssi": -58
 }
 ```
+
+`call_state`（ADR-0047 / 工单 02）：仅 `APP_STATE_WAIT_WAKE` 且无活跃会话报 `idle`；
+仅活跃通话（唤醒会话、提醒会话、转接确认会话、原地换房后的设备腿）报 `in_call`；
+深睡、配网、WiFi/WS 连接中、ERROR 恢复等一律**省略该字段**（未知，平台归「暂不可达」），
+绝不报 `in_call`。会话开始/结束立即上报一次，周期心跳带当前值。
+
+`supports_transfer_confirm` 与 `supports_call_state_v3`：从 `1.3.0-adr0047-v1` 起固件在 status 中
+同时上报 `true`；两者都满足才允许平台下发 `kind=transfer_confirm`。旧固件（如 `1.2.0-ota-test7`）
+不报这两项，深睡误报 `in_call` 由平台 `supportsCallStateV3` 门槛拦截，不进入继续呼叫分支。
 
 `Status queued` 表示客户端入队，`Status PUBACK` 表示 broker 已接收。
 MQTT 的协议 PUBACK 与原来的业务播放结果 ACK 是两件事；前者正常保留。

@@ -10,9 +10,12 @@
 #include <time.h>
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#ifndef ESP_LOGI
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
+#endif
 #define ESP_ERR_NOT_FOUND 5
 #define ESP_FAIL (-1)
 #define ESP_EVENT_ANY_ID (-1)
@@ -22,7 +25,9 @@ static unsigned checks;
 #ifndef DEVICE_MQTT_FORWARD_TASK_TO_WS
 #define DEVICE_MQTT_FORWARD_TASK_TO_WS 1
 #endif
+#ifndef __has_include
 #define __has_include(x) 0
+#endif
 #define NVS_READWRITE 1
 #define ESP_ERR_NVS_NOT_FOUND 20
 #define ESP_ERR_NVS_NOT_ENOUGH_SPACE 21
@@ -69,8 +74,37 @@ static int64_t esp_timer_get_time(void) { return fake_now * 1000; }
 static uint32_t esp_random(void) { return 20; }
 static bool wifi_service_get_ip_str(char *p,size_t n) { snprintf(p,n,"192.0.2.1"); return true; }
 static int wifi_service_get_rssi(void) { return -50; }
+/* 主机测试桩：提供生产 MQTT 服务当前依赖的 ESP-IDF 堆与网络查询接口。 */
+typedef struct { size_t total_free_bytes; } multi_heap_info_t;
+#define MALLOC_CAP_INTERNAL 1
+#define MALLOC_CAP_8BIT 2
+static void heap_caps_get_info(multi_heap_info_t *info, unsigned caps) { (void)caps; info->total_free_bytes=200000; }
+static bool wifi_service_set_net_active(bool active) { (void)active; return true; }
+static void device_ota_offer(const char *ota_id, const char *version,
+                             const char *url, const char *sha256) {
+    (void)ota_id; (void)version; (void)url; (void)sha256;
+}
 typedef struct { const char *version; } mock_description_t;
-static const mock_description_t *esp_app_get_description(void) { static mock_description_t d={"test-version"}; return &d; }
+static const char *mock_firmware_version = "1.3.0-adr0047-v1";
+static const mock_description_t *esp_app_get_description(void) { static mock_description_t d; d.version=mock_firmware_version; return &d; }
+/* ADR-0047：主机测试桩直接提供应用状态机，不引入另一套 RTOS 头文件。 */
+typedef enum {
+    APP_STATE_INIT = 0,
+    APP_STATE_WIFI_CONNECTING,
+    APP_STATE_WIFI_CONNECTED,
+    APP_STATE_WS_CONNECTING,
+    APP_STATE_WS_CONNECTED,
+    APP_STATE_WS_CONNECTING_WAKE,
+    APP_STATE_WAIT_WAKE,
+    APP_STATE_LISTENING,
+    APP_STATE_PLAYING,
+    APP_STATE_ERROR,
+    APP_STATE_SLEEP,
+    APP_STATE_PROVISIONING,
+} app_state_t;
+static app_state_t mock_app_state = APP_STATE_WAIT_WAKE;
+static app_state_t app_state_get(void) { return mock_app_state; }
+static app_state_t app_state_set(app_state_t s) { app_state_t prev = mock_app_state; mock_app_state = s; return prev; }
 typedef unsigned nvs_handle_t;
 static bool fail_commit;
 static int fail_commit_slot = -1;
@@ -272,17 +306,77 @@ int main(void)
     connect_ok(); CHECK(publishes==1 && subscriptions==1);
     CHECK(!strcmp(last_topic,config.mqtt.publish_topic));
     cJSON *status=cJSON_Parse(last_payload);
-    CHECK(status && cJSON_GetArraySize(status)==4);
-    CHECK(!strcmp(cJSON_GetObjectItem(status,"firmware_version")->valuestring,"test-version"));
+    CHECK(status && cJSON_GetArraySize(status)==7);
+    CHECK(!strcmp(cJSON_GetObjectItem(status,"firmware_version")->valuestring,"1.3.0-adr0047-v1"));
     CHECK(!strcmp(cJSON_GetObjectItem(status,"board")->valuestring,"esp-vocat-v1.2"));
+    CHECK(!strcmp(cJSON_GetObjectItem(status,"call_state")->valuestring,"idle"));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_transfer_confirm")));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_call_state_v3")));
     CHECK(!strcmp(cJSON_GetObjectItem(status,"ip")->valuestring,"192.0.2.1"));
     CHECK(cJSON_GetObjectItem(status,"rssi")->valueint==-50);
     CHECK(!cJSON_GetObjectItem(status,"ts")); cJSON_Delete(status);
     fake_now+=59999; step(); CHECK(publishes==1);
     fake_now+=1; step(); CHECK(publishes==2);
+    status=cJSON_Parse(last_payload);
+    CHECK(status && !strcmp(cJSON_GetObjectItem(status,"call_state")->valuestring,"idle"));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_transfer_confirm")));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_call_state_v3")));
+    cJSON_Delete(status);
     step(); CHECK(publishes==2);
     signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
     device_mqtt_service_poll(true,1,NULL); step(); CHECK(stops==0 && starts==1);
+
+    /* 活跃会话开始/结束立即上报一次，周期心跳带当前值。 */
+    fake_now+=1000; app_state_set(APP_STATE_LISTENING);
+    device_mqtt_service_on_conversation_state_changed(); step();
+    CHECK(publishes==3);
+    status=cJSON_Parse(last_payload);
+    CHECK(status && !strcmp(cJSON_GetObjectItem(status,"call_state")->valuestring,"in_call"));
+    cJSON_Delete(status);
+    signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
+    app_state_set(APP_STATE_WAIT_WAKE);
+    device_mqtt_service_on_conversation_state_changed(); step();
+    CHECK(publishes==4);
+    status=cJSON_Parse(last_payload);
+    CHECK(status && !strcmp(cJSON_GetObjectItem(status,"call_state")->valuestring,"idle"));
+    cJSON_Delete(status);
+    signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
+
+    /* 深睡/配网/连接中/ERROR 等非 WAIT_WAKE 态不得报 in_call。 */
+    static const app_state_t non_idle_states[] = {
+        APP_STATE_INIT, APP_STATE_WIFI_CONNECTING, APP_STATE_WIFI_CONNECTED,
+        APP_STATE_WS_CONNECTING, APP_STATE_WS_CONNECTED, APP_STATE_ERROR, APP_STATE_SLEEP,
+        APP_STATE_PROVISIONING
+    };
+    for (unsigned i = 0; i < sizeof(non_idle_states)/sizeof(non_idle_states[0]); ++i) {
+        fake_now+=1000; app_state_set(non_idle_states[i]);
+        device_mqtt_service_on_conversation_state_changed(); step();
+        status=cJSON_Parse(last_payload);
+        CHECK(status && !cJSON_GetObjectItem(status,"call_state"));
+        cJSON_Delete(status);
+        signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
+    }
+    /* 活跃通话态（含连接中、监听、播放、原地换房后的同一条会话）才报 in_call。 */
+    static const app_state_t active_call_states[] = {
+        APP_STATE_WS_CONNECTING_WAKE, APP_STATE_LISTENING, APP_STATE_PLAYING
+    };
+    for (unsigned i = 0; i < sizeof(active_call_states)/sizeof(active_call_states[0]); ++i) {
+        fake_now+=1000; app_state_set(active_call_states[i]);
+        device_mqtt_service_on_conversation_state_changed(); step();
+        status=cJSON_Parse(last_payload);
+        CHECK(status && !strcmp(cJSON_GetObjectItem(status,"call_state")->valuestring,"in_call"));
+        cJSON_Delete(status);
+        signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
+    }
+    app_state_set(APP_STATE_WAIT_WAKE);
+    mock_firmware_version = "1.1.0-legacy";
+    device_mqtt_service_on_conversation_state_changed(); step();
+    status=cJSON_Parse(last_payload);
+    CHECK(status && !cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_transfer_confirm")));
+    CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(status,"supports_call_state_v3")));
+    cJSON_Delete(status);
+    signal_event(MQTT_EVENT_PUBLISHED,worker->status_id,0);
+    mock_firmware_version = "1.3.0-adr0047";
 
     const char *fragmented=" {\"task_id\":\"10\",\"kind\":\"reminder\","
         "\"content\":\"请按原文播报：\\\"午饭\\\"\\n时间到了\",\"fire_at\":\"2020-01-01T01:02:03.000Z\"} ";

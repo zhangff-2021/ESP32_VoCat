@@ -2,6 +2,12 @@
 
 适用工程：`ESP32_VoCatXKorvo`。
 2026-11-22 新增，与平台侧《设备侧「转设备」协议契约》同步冻结。
+
+> ⚠️ **ADR-0047 取代本文件下方的旧 `kind=transfer` 直呼流程**：本版固件按
+> `1.3.0-adr0047-v1` 上报 `call_state` 三态与 `supports_transfer_confirm` /
+> `supports_call_state_v3` 能力标记，确认会话由平台服务端裁决，原地换房由网关完成、
+> 全程不得向设备发 `session.closed`；固件需保留旧 `kind=transfer` 分支供平台回滚窗口使用。
+> 平台侧权威契约见 livekit 仓 `docs/DEVICE-TRANSFER-PROTOCOL.md` 与 ADR-0047。
 平台侧权威文档在 livekit 仓 `docs/DEVICE-TRANSFER-PROTOCOL.md`。
 平台侧决策依据：livekit 仓 `docs/adr/0035-transfer-to-device-bridges-in-same-room.md`（ADR-0035）
 与 `docs/adr/0037-multi-party-transfer-first-answered-wins.md`（ADR-0037，多方转接）。

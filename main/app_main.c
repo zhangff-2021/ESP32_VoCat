@@ -264,6 +264,7 @@ static void end_conversation(const char *reason)
     d3_retry_pending = false;
     /* WS 关闭即平台挂断；不发送额外结束或 cancel 帧。 */
     stop_session_audio();
+    device_mqtt_service_on_conversation_state_changed();
     if (wifi_service_get_state() == WIFI_STATE_GOT_IP) led_set_waiting_wake();
     else led_set_wifi_err();
     ESP_LOGI(TAG, "Conversation ended: %s; cleanup_pending=%d", reason, cleanup_pending);
@@ -498,6 +499,7 @@ static void start_audio_session(const char *reason)
     session_started_ms = (uint32_t)now_ms();
     resume_deadline_ms = 0;
     release_reminder(true); /* 仅表示通知已关联到会话，绝非播放完成 ACK。 */
+    device_mqtt_service_on_conversation_state_changed();
     led_set_listening();
     ESP_LOGI(TAG, "Full-duplex session active; source=%s; continuous microphone and playback", reason);
     ESP_LOGI(TAG, "Idle timeout: %u s; input=platform speech_started/stopped, output=PCM level",
@@ -538,6 +540,7 @@ static void start_conversation(const char *reason)
     d3_preconnect_url[0] = 0;
     d3_preconnect_token[0] = 0;
     app_state_set(APP_STATE_WS_CONNECTING_WAKE);
+    device_mqtt_service_on_conversation_state_changed();
     retry_at_ms = now_ms();
     led_set_connecting();
     if (ws_service_get_state() == WS_STATE_PRECONNECTED) {
@@ -572,6 +575,7 @@ static void poll_conversation(void)
     app_state_t desired = audio_out_is_streaming() ? APP_STATE_PLAYING : APP_STATE_LISTENING;
     if (app_state_get() == desired) return;
     app_state_set(desired);
+    device_mqtt_service_on_conversation_state_changed();
     if (desired == APP_STATE_PLAYING) led_set_speaking();
     else led_set_listening();
 }
@@ -613,6 +617,7 @@ static void enter_provisioning(const char *reason)
     esp_err_t err = provisioning_service_start();
     if (err == ESP_OK) {
         app_state_set(APP_STATE_PROVISIONING);
+        device_mqtt_service_on_conversation_state_changed();
         led_set_connecting();
         ESP_LOGI(TAG, "Wi-Fi setup active; submit credentials on the local web page");
     } else {
@@ -837,6 +842,7 @@ static void main_task(void *arg)
     ESP_LOGI(TAG, "Boot session=%08lx reset_reason=%d build=unified-full-duplex-v1; fresh wake required",
              (unsigned long)esp_random(), esp_reset_reason());
     app_state_set(APP_STATE_WAIT_WAKE);
+    device_mqtt_service_on_conversation_state_changed();
     led_set_wifi_err();
     if (start_saved_wifi() != ESP_OK) enter_provisioning("no usable Wi-Fi configuration");
 

@@ -16,6 +16,8 @@ void device_mqtt_service_set_dispatch_allowed(bool allowed);
 void device_mqtt_service_set_network_active(bool active);
 /* 仅真实用户唤醒解除 CONNACK 4/5 五次失败的熔断；任务/定时轮询不解除。 */
 void device_mqtt_service_on_wake(void);
+/* ADR-0047：会话开始/结束立即上报一次 call_state，周期心跳仍带当前值。 */
+void device_mqtt_service_on_conversation_state_changed(void);
 typedef struct {
     char device_id[65];
     unsigned count;
