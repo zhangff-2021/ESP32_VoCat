@@ -42,8 +42,7 @@ static bool device_transfer_supports_call_state_v3(const char *version)
 static bool device_transfer_has_active_call(void)
 {
     app_state_t state = app_state_get();
-    return state == APP_STATE_LISTENING || state == APP_STATE_PLAYING ||
-           state == APP_STATE_WS_CONNECTING_WAKE;
+    return state == APP_STATE_LISTENING || state == APP_STATE_PLAYING;
 }
 
 static const char *device_transfer_call_state_value(void)
