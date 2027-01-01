@@ -98,3 +98,16 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-unused-function
     -Wno-unused-variable
 )
+
+set(wake_model_image "${CMAKE_CURRENT_BINARY_DIR}/wake_model.bin")
+add_custom_command(
+    OUTPUT "${wake_model_image}"
+    COMMAND ${PYTHON} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack_wake_model.py"
+        --models "${CMAKE_BINARY_DIR}/srmodels/srmodels.bin"
+        --output "${wake_model_image}"
+    DEPENDS "${CMAKE_BINARY_DIR}/srmodels/srmodels.bin"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack_wake_model.py"
+    VERBATIM)
+add_custom_target(wake_model_bin ALL DEPENDS "${wake_model_image}")
+add_dependencies(${COMPONENT_LIB} wake_model_bin)
+target_sources(${COMPONENT_LIB} PRIVATE "${wake_model_image}")

@@ -51,6 +51,7 @@
 #include "proto_service.h"
 #include "audio_in.h"
 #include "wake_word.h"
+#include "wake_model_sync.h"
 #include "provisioning_service.h"
 #include "button_service.h"
 #include "button_policy.h"
@@ -80,6 +81,10 @@ static bool s_ui_ready;
 static esp_err_t system_init(void)
 {
     ESP_LOGI(TAG, "=== YMOS VoCat v1.2 starting (ESP-IDF v6.1, touchscreen, device MQTT) ===");
+
+    esp_err_t wake_sync_err = wake_model_sync_from_app();
+    if (wake_sync_err != ESP_OK)
+        ESP_LOGE(TAG, "Wake model sync failed: %s", esp_err_to_name(wake_sync_err));
 
 #if CONFIG_SPIRAM
     if (esp_psram_get_size() > 0) {
