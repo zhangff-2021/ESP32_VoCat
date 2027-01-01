@@ -22,8 +22,10 @@ static uint32_t voice_samples,received_voice_samples,last_voice_ms;
 static uint32_t received_abs_sum;
 static size_t received_samples;
 static int64_t prefill_started_us;
+static int64_t last_pcm_write_us;
 static uint32_t underruns,supplied_samples,decoded_packets,decode_max_us,write_max_us;
 static uint32_t decode_total_us,decode_samples,decode_over_budget;
+static uint32_t rebuffers,rx_queue_age_max_us,write_max_wait_us;
 static uint32_t signal_peak,signal_samples,signal_nonzero;
 static uint64_t signal_abs_sum;
 static int64_t stats_at;
@@ -44,6 +46,7 @@ int main(void)
     audio_out_set_streaming(true);
     CHECK(audio_out_play_opus(&packet,1)==960);
     CHECK(signal_samples==960 && signal_peak==0 && signal_nonzero==0 && writes==1);
+    CHECK(rebuffers==0 && rx_queue_age_max_us==0 && write_max_wait_us==0 && last_pcm_write_us==0);
     audio_out_set_streaming(false); CHECK(summaries==1); /* 60 ms 短流也记录 EOF 摘要。 */
     audio_out_set_streaming(false); CHECK(summaries==1);
     stream_open=false; audio_out_set_streaming(true); CHECK(!signal_samples);

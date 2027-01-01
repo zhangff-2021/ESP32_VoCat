@@ -2,6 +2,7 @@
  * 驱动写入在主机记录为块，不模拟真实 I2S 时序或多核调度。 */
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdatomic.h>
 #include "esp_err.h"
@@ -23,13 +24,14 @@ static uint32_t voice_samples, received_voice_samples, last_voice_ms;
 static uint32_t received_abs_sum;
 static size_t received_samples;
 static int64_t prefill_started_us;
+static int64_t last_pcm_write_us;
+static uint32_t rebuffers, rx_queue_age_max_us, write_max_wait_us;
 static int64_t time_us;
 static bool interrupt_on_wait;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); exit(1); } } while(0)
 BaseType_t xSemaphoreTake(SemaphoreHandle_t s,TickType_t ticks) { (void)s; (void)ticks; return pdTRUE; }
 BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { (void)s; return pdTRUE; }
 int64_t esp_timer_get_time(void) { return time_us; }
-void audio_out_request_stop(void);
 void vTaskDelay(TickType_t ticks)
 { time_us+=(int64_t)ticks*1000; ++waits; if(interrupt_on_wait) audio_out_request_stop(); }
 static esp_err_t write_block(int16_t *pcm)
@@ -62,6 +64,7 @@ int main(void)
     CHECK(!pcm_count && !pcm_read && !pcm_write && !stream_open && !output_started);
     CHECK(!playback_streaming && stream_drained && !audio_out_stop_requested());
     CHECK(!pcm_received && last_pcm_ms==0);
+    CHECK(!rebuffers && !rx_queue_age_max_us && !write_max_wait_us && !last_pcm_write_us);
     CHECK(blocks==PCM_DMA_BLOCKS+2 && last_sample==0 && speaker==(void*)1);
     stream_open=true; CHECK(audio_out_write(pcm,sizeof(pcm))==ESP_OK && pcm_count==320);
     CHECK(pcm_ring[0]==1); /* 新流不会继承旧队列。 */

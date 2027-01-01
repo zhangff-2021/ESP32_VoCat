@@ -14,6 +14,7 @@ idf_component_register(
         "event_bus.c"
         "audio_in.c"
         "wake_word.c"
+        "wake_model_sync.c"
         "audio_out.c"
         "ws_service.c"
 
@@ -110,4 +111,10 @@ add_custom_command(
     VERBATIM)
 add_custom_target(wake_model_bin ALL DEPENDS "${wake_model_image}")
 add_dependencies(${COMPONENT_LIB} wake_model_bin)
-target_sources(${COMPONENT_LIB} PRIVATE "${wake_model_image}")
+set(generated_wake_model_asm "${CMAKE_CURRENT_BINARY_DIR}/wake_model.bin.S")
+add_custom_command(
+    OUTPUT "${generated_wake_model_asm}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${wake_model_image}" "${generated_wake_model_asm}"
+    DEPENDS "${wake_model_image}"
+    VERBATIM)
+target_sources(${COMPONENT_LIB} PRIVATE "${generated_wake_model_asm}")

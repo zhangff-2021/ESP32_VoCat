@@ -49,6 +49,10 @@ static int64_t prefill_started_us;
 static int16_t last_sample;
 static uint32_t underruns, supplied_samples, decoded_packets, decode_max_us, write_max_us;
 static uint32_t decode_total_us, decode_samples, decode_over_budget;
+/* 来自 openai-live-esp32 的播放缓冲思路：欠载后按实际解码采样重填，
+ * 并记录队列滞留、写入和重填次数，便于定位短暂断包与真实听感问题。 */
+static uint32_t rebuffers, rx_queue_age_max_us, write_max_wait_us;
+static int64_t last_pcm_write_us;
 /* 解码后、音量增益前的幅度诊断；与输出活动计时分开，静音包不续会话。 */
 static uint32_t signal_peak, signal_samples, signal_nonzero;
 static uint64_t signal_abs_sum;
@@ -218,13 +222,22 @@ static void ramp_to_zero(int16_t *mono, size_t from)
 static void measure_pcm_signal(const int16_t *pcm, size_t samples)
 {
     for (size_t i=0; i<samples; ++i) {
-        int32_t sample=pcm[i]; /* 先扩展，保证 -32768 的绝对值不会溢出。 */
-        uint32_t magnitude=(uint32_t)(sample<0 ? -sample : sample);
+        uint32_t magnitude=pcm_abs_sample(pcm[i]);
         if(magnitude>signal_peak) signal_peak=magnitude;
         signal_abs_sum+=magnitude;
         if(magnitude) ++signal_nonzero;
     }
     signal_samples+=(uint32_t)samples;
+}
+
+static void observe_playout_starvation(int64_t now_us)
+{
+    if (!output_started || stream_eof) return;
+    if (last_pcm_write_us && (uint64_t)(now_us - last_pcm_write_us) >= PCM_PREFILL_WAIT_MS * 1000u) {
+        ++rebuffers;
+        output_started = false;
+        prefill_started_us = now_us;
+    }
 }
 
 /* output_lock 已持有。空缓存只结束本次出声，不关闭可继续收音频的会话。 */
@@ -238,10 +251,12 @@ static esp_err_t output_pcm_block(void)
         fade_samples=80; /* 5 ms onset ramp */
     }
     size_t n=output_started && !atomic_load(&stop_requested) ? pcm_take_count(pcm_count) : 0;
-    uint32_t abs_sum=0;
+    uint32_t abs_sum=0, qualified=0;
     for(size_t i=0;i<n;++i) {
         mono[i]=pcm_ring[pcm_read]; pcm_read=(pcm_read+1)%PCM_CAPACITY;
-        abs_sum+=(uint32_t)abs((int)mono[i]); /* 在起播淡入与硬件音量之前判定活动。 */
+        uint32_t magnitude=pcm_abs_sample(mono[i]); /* 在起播淡入与硬件音量之前判定活动。 */
+        abs_sum+=magnitude;
+        if(magnitude >= PCM_VOICE_ABS_THRESHOLD) ++qualified;
         if(fade_samples) { mono[i]=pcm_scale(mono[i],80-fade_samples,80); --fade_samples; }
     }
     pcm_count-=n;
@@ -250,8 +265,10 @@ static esp_err_t output_pcm_block(void)
         if(!stream_eof) ++underruns;
         ramp_to_zero(mono,n);
         output_started=false;
+        prefill_started_us=esp_timer_get_time();
     }
-    bool voice=pcm_voice_update(&voice_samples,abs_sum,n);
+    bool voice=(qualified >= PCM_VOICE_MIN_QUALIFIED &&
+                pcm_voice_update(&voice_samples,abs_sum,n));
     esp_err_t err=write_block(mono);
     last_sample=mono[PCM_BLOCK-1];
     uint32_t now_ms=(uint32_t)(esp_timer_get_time()/1000);
@@ -294,16 +311,20 @@ static void playback_worker(void *arg)
         uint32_t gaps=underruns, dec=decode_max_us, wr=write_max_us, samples=supplied_samples;
         uint32_t dec_total=decode_total_us, dec_audio=decode_samples, dec_slow=decode_over_budget;
         uint32_t peak=signal_peak, mean=signal_samples ? (uint32_t)(signal_abs_sum/signal_samples) : 0;
+        uint32_t rebuf=rebuffers, age_max=rx_queue_age_max_us, write_wait_max=write_max_wait_us;
         if(report) {
             stats_at=now; decode_max_us=write_max_us=0;
             decode_total_us=decode_samples=decode_over_budget=0;
+            rebuffers=rx_queue_age_max_us=write_max_wait_us=0;
         }
         xSemaphoreGive(output_lock);
         if(report) ESP_LOGI("audio_out", "Playback stats: buffered_ms=%u starvations=%lu decode_max_us=%lu write_max_us=%lu pcm_ms=%lu "
-            "decode_work_ms=%lu decode_audio_ms=%lu decode_slow=%lu pcm_peak=%lu pcm_mean_abs=%lu",
+            "decode_work_ms=%lu decode_audio_ms=%lu decode_slow=%lu pcm_peak=%lu pcm_mean_abs=%lu "
+            "rebuffers=%lu rx_age_max_us=%lu write_wait_max_us=%lu",
             (unsigned)(buffered/16),(unsigned long)gaps,(unsigned long)dec,(unsigned long)wr,(unsigned long)(samples/16),
             (unsigned long)(dec_total/1000),(unsigned long)(dec_audio/16),(unsigned long)dec_slow,
-            (unsigned long)peak,(unsigned long)mean);
+            (unsigned long)peak,(unsigned long)mean,(unsigned long)rebuf,
+            (unsigned long)age_max,(unsigned long)write_wait_max);
         if(err!=ESP_OK) { event_bus_publish(EV_AUDIO_INPUT_ERROR,NULL,0); vTaskDelay(pdMS_TO_TICKS(20)); }
         /* Fairness between blocks even if DMA has several free descriptors. */
         vTaskDelay(1);
@@ -326,9 +347,13 @@ esp_err_t audio_out_write(const int16_t *pcm_data,size_t pcm_len)
             xSemaphoreGive(output_lock); return ESP_ERR_INVALID_STATE;
         }
         if(!pcm_count && !output_started) prefill_started_us=esp_timer_get_time();
+        int64_t now_us=esp_timer_get_time();
+        if(last_pcm_write_us && (uint64_t)(now_us-last_pcm_write_us) >= PCM_PREFILL_WAIT_MS * 1000u)
+            observe_playout_starvation(now_us);
         stream_drained=false;
         size_t before=pos;
         bool voice=false;
+        uint32_t write_wait_us=last_pcm_write_us ? (uint32_t)(now_us-last_pcm_write_us) : 0;
         uint32_t now_ms=(uint32_t)(esp_timer_get_time()/1000);
         if(!pcm_received || (uint32_t)(now_ms-last_pcm_ms)>PCM_PREFILL_WAIT_MS) {
             received_voice_samples=received_abs_sum=0;
@@ -348,6 +373,9 @@ esp_err_t audio_out_write(const int16_t *pcm_data,size_t pcm_len)
         if(pos>before) {
             pcm_received=true;
             last_pcm_ms=now_ms;
+            uint32_t age_us=(uint32_t)(now_us-prefill_started_us);
+            if(age_us>rx_queue_age_max_us) rx_queue_age_max_us=age_us;
+            if(write_wait_us>write_max_wait_us) write_max_wait_us=write_wait_us;
             /* 新有效声音入队即取消待机，避免在 30 秒临界点因预填/排队误挂。
              * 输出任务播放有效尾音时继续续期；静音包不刷新这个时间。 */
             if(voice)
@@ -358,6 +386,7 @@ esp_err_t audio_out_write(const int16_t *pcm_data,size_t pcm_len)
             if(esp_timer_get_time()>deadline) return ESP_ERR_TIMEOUT;
             vTaskDelay(1);
         }
+        last_pcm_write_us=esp_timer_get_time();
     }
     return ESP_OK;
 }
@@ -373,6 +402,8 @@ void audio_out_set_streaming(bool active)
         stream_open=true; stream_eof=false; stream_drained=false; output_started=false;
         drain_blocks=0; underruns=supplied_samples=decoded_packets=decode_max_us=write_max_us=0;
         decode_total_us=decode_samples=decode_over_budget=0;
+        rebuffers=rx_queue_age_max_us=write_max_wait_us=0;
+        last_pcm_write_us=0;
         signal_peak=signal_samples=signal_nonzero=0; signal_abs_sum=0;
         stats_at=esp_timer_get_time(); state=AUDIO_OUT_STATE_IDLE;
         prefill_started_us=stats_at; voice_samples=received_voice_samples=0;
@@ -437,6 +468,8 @@ esp_err_t audio_out_stop(void)
     atomic_store(&playback_streaming,false);
     atomic_store(&last_voice_ms,0); voice_samples=received_voice_samples=0; prefill_started_us=0;
     received_abs_sum=0; received_samples=0;
+    rebuffers=rx_queue_age_max_us=write_max_wait_us=0;
+    last_pcm_write_us=0;
     int16_t mono[PCM_BLOCK]={0};
     ramp_to_zero(mono,0);
     esp_err_t err=write_block(mono);

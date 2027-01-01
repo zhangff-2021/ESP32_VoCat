@@ -11,10 +11,18 @@
 #define PCM_PREFILL_WAIT_MS 300u
 #define PCM_VOICE_MEAN_ABS 64u
 #define PCM_VOICE_MIN_SAMPLES 640u /* 40 ms 连续有效幅度，过滤单个脉冲。 */
+#define PCM_VOICE_ABS_THRESHOLD 64u /* 单样本阈值，32 个连续样本即可达标。 */
+#define PCM_VOICE_MIN_QUALIFIED 640u
 /* UI 只跟随成功入队的音频，短暂断包不切画面；不用于有效语音/静默计时。 */
 #define PCM_UI_HOLD_MS 700u
 static inline bool pcm_can_start(size_t count, bool eof, uint32_t waited_ms)
 { return count > 0 && (count >= PCM_PREFILL || eof || waited_ms >= PCM_PREFILL_WAIT_MS); }
+/* 与信源无关的有界绝对值，避免 int16_t 最小值 -32768 溢出成负值。 */
+static inline uint32_t pcm_abs_sample(int16_t sample)
+{
+    int32_t value = sample;
+    return (uint32_t)(value < 0 ? -value : value);
+}
 /* 这是活动检测而非语义识别；阈值按增益前的 signed 16-bit PCM 计。 */
 static inline bool pcm_voice_update(uint32_t *qualified_samples, uint32_t abs_sum, size_t samples)
 {
@@ -22,11 +30,33 @@ static inline bool pcm_voice_update(uint32_t *qualified_samples, uint32_t abs_su
         *qualified_samples = 0;
         return false;
     }
-    if (*qualified_samples < PCM_VOICE_MIN_SAMPLES) {
+    if (*qualified_samples < PCM_VOICE_MIN_QUALIFIED) {
         *qualified_samples += (uint32_t)samples;
-        if (*qualified_samples > PCM_VOICE_MIN_SAMPLES) *qualified_samples = PCM_VOICE_MIN_SAMPLES;
+        if (*qualified_samples > PCM_VOICE_MIN_QUALIFIED) *qualified_samples = PCM_VOICE_MIN_QUALIFIED;
     }
-    return *qualified_samples >= PCM_VOICE_MIN_SAMPLES;
+    return *qualified_samples >= PCM_VOICE_MIN_QUALIFIED;
+}
+static inline uint32_t pcm_voice_qualified(uint32_t *qualified_samples,
+                                           const int16_t *pcm, size_t samples)
+{
+    uint32_t abs_sum = 0;
+    uint32_t above = 0;
+    if (!pcm || !samples) return 0;
+    for (size_t i = 0; i < samples; ++i) {
+        uint32_t magnitude = pcm_abs_sample(pcm[i]);
+        abs_sum += magnitude;
+        if (magnitude >= PCM_VOICE_ABS_THRESHOLD) ++above;
+    }
+    if (above >= PCM_VOICE_MIN_QUALIFIED) {
+        if (*qualified_samples < PCM_VOICE_MIN_QUALIFIED) {
+            *qualified_samples += (uint32_t)samples;
+            if (*qualified_samples > PCM_VOICE_MIN_QUALIFIED)
+                *qualified_samples = PCM_VOICE_MIN_QUALIFIED;
+        }
+        return *qualified_samples >= PCM_VOICE_MIN_QUALIFIED ? abs_sum : 0;
+    }
+    *qualified_samples = 0;
+    return 0;
 }
 static inline size_t pcm_take_count(size_t count)
 { return count < PCM_BLOCK ? count : PCM_BLOCK; }

@@ -7,6 +7,7 @@
 #include "esp_err.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <stdint.h>
 #include "../../main/pcm_policy.h"
 #define AUDIO_OUT_SAMPLE_RATE 16000
 #define AUDIO_OUT_STATE_IDLE 1
@@ -32,6 +33,8 @@ static int16_t pcm_ring[PCM_CAPACITY],last_sample;
 static int state,output_volume=0;
 static uint32_t underruns,supplied_samples,decoded_packets,decode_max_us,write_max_us;
 static uint32_t decode_total_us,decode_samples,decode_over_budget;
+static uint32_t rebuffers,rx_queue_age_max_us,write_max_wait_us;
+static int64_t last_pcm_write_us;
 static uint32_t signal_peak,signal_samples,signal_nonzero;
 static uint64_t signal_abs_sum;
 static int64_t stats_at,prefill_started_us,test_time_us;
@@ -104,6 +107,31 @@ int main(void)
     begin(); memset(pcm,0,sizeof(pcm)); pcm[0]=INT16_MIN;
     CHECK(audio_out_write(pcm,sizeof(pcm))==ESP_OK); steps(40);
     CHECK(!audio_out_get_last_voice_ms()); /* 单点高峰不刷新待机计时。 */
+    begin(); fill(pcm,320,1000);
+    CHECK(audio_out_write(pcm,320*sizeof(int16_t))==ESP_OK);
+    steps(2);
+    CHECK(supplied_samples==320 && !output_started);
+    test_time_us+=PCM_PREFILL_WAIT_MS*1000u;
+    observe_playout_starvation(test_time_us);
+    CHECK(rebuffers==1 && !output_started); /* 断供超过 300 ms 后重填。 */
+    CHECK(audio_out_write(pcm,320*sizeof(int16_t))==ESP_OK);
+    CHECK(rx_queue_age_max_us>=(uint32_t)(PCM_PREFILL_WAIT_MS*1000u));
+    CHECK(write_max_wait_us>=(uint32_t)(PCM_PREFILL_WAIT_MS*1000u));
+    steps(2); CHECK(supplied_samples==640);
+    CHECK(pcm_abs_sample(INT16_MIN)==32768u && pcm_abs_sample(INT16_MAX)==32767u);
+    voice_samples=0;
+    memset(pcm,0,sizeof(pcm)); pcm[0]=INT16_MIN;
+    CHECK(!pcm_voice_qualified(&voice_samples,pcm,PCM_BLOCK) && voice_samples==0);
+    fill(pcm,PCM_BLOCK,INT16_MIN);
+    voice_samples=0;
+    CHECK(pcm_voice_qualified(&voice_samples,pcm,PCM_BLOCK)!=0 &&
+          voice_samples>=PCM_VOICE_MIN_QUALIFIED);
+    voice_samples=0;
+    begin(); fill(pcm,PCM_PREFILL,INT16_MIN);
+    CHECK(audio_out_write(pcm,sizeof(pcm))==ESP_OK); steps(40);
+    CHECK(audio_out_get_last_voice_ms()!=0); /* 满幅负峰值不会溢出成静音。 */
+    fill(pcm,PCM_BLOCK,63);
+    CHECK(!pcm_voice_qualified(&voice_samples,pcm,PCM_BLOCK) && voice_samples==0);
     begin(); fill(pcm,PCM_PREFILL,1000);
     test_time_us=((int64_t)UINT32_MAX-39)*1000;
     CHECK(audio_out_write(pcm,sizeof(pcm))==ESP_OK); steps(4);

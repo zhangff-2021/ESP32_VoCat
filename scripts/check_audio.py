@@ -39,12 +39,14 @@ def main():
     audio = (root / "main/audio_out.c").read_text(encoding="utf-8")
     (output / "audio_stop.inc").write_text("\n\n".join(extract(audio, name) for name in
         ("ramp_to_zero", "audio_out_write", "audio_out_stop", "audio_out_request_stop",
-         "audio_out_stop_requested")), encoding="utf-8")
+         "audio_out_stop_requested", "observe_playout_starvation")), encoding="utf-8")
     (output / "audio_signal.inc").write_text("\n\n".join(extract(audio, name) for name in
-        ("measure_pcm_signal", "audio_out_set_streaming", "audio_out_play_opus")), encoding="utf-8")
+        ("measure_pcm_signal", "observe_playout_starvation", "audio_out_set_streaming",
+         "audio_out_play_opus")), encoding="utf-8")
     (output / "audio_continuous.inc").write_text("\n\n".join(extract(audio, name) for name in
-        ("ramp_to_zero", "output_pcm_block", "audio_out_write", "audio_out_set_streaming",
-         "audio_out_is_streaming", "audio_out_get_last_voice_ms", "audio_out_is_drained")), encoding="utf-8")
+        ("ramp_to_zero", "observe_playout_starvation", "output_pcm_block", "audio_out_write",
+         "audio_out_set_streaming", "audio_out_is_streaming", "audio_out_get_last_voice_ms",
+         "audio_out_is_drained")), encoding="utf-8")
     wake = (root / "main/wake_word.c").read_text(encoding="utf-8")
     (output / "wake_fifo.inc").write_text("\n\n".join(extract(wake, name) for name in
         ("audio_buffer_frames_locked", "discard_oldest_audio_locked", "clear_audio_buffer_locked",
