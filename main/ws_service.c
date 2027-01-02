@@ -148,6 +148,31 @@ static void log_connection_memory(const char *phase)
              (unsigned)external.largest_free_block, (unsigned)external.minimum_free_bytes);
 }
 
+/* 会话激活分段观测：只在生命周期边界采样，不逐帧扫堆、不改变行为。 */
+static int64_t activation_started_us;
+static bool activation_first_opus_logged;
+
+void ws_service_log_activation_phase(const char *phase)
+{
+    multi_heap_info_t internal, external;
+    heap_caps_get_info(&internal, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    heap_caps_get_info(&external, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    long long elapsed_ms = activation_started_us
+        ? (long long)((esp_timer_get_time() - activation_started_us) / 1000)
+        : 0;
+    ESP_LOGI(TAG, "D3 activation [gen=%u phase=%s]: +%lld ms internal free=%u largest=%u min=%u psram=%u",
+             (unsigned)ws_service_generation(), phase, elapsed_ms,
+             (unsigned)internal.total_free_bytes, (unsigned)internal.largest_free_block,
+             (unsigned)internal.minimum_free_bytes, (unsigned)external.total_free_bytes);
+}
+
+void ws_service_activation_begin(void)
+{
+    activation_started_us = esp_timer_get_time();
+    activation_first_opus_logged = false;
+    ws_service_log_activation_phase("activation.begin");
+}
+
 /* 仅在鉴权发送前计算一次，输入就是本次将发送的 token，而非固件默认值。
  * 只记录长度和 SHA-256 指纹；不输出密钥原文/鉴权 JSON，也不改变鉴权结果。
  * ESP-IDF 6.1 在系统启动时初始化 PSA；诊断失败只告警，不阻断原有语音流程。 */
@@ -720,6 +745,10 @@ esp_err_t ws_service_send_opus_frame(const uint8_t *data, size_t len)
         if (proto_build_input_audio_append(json, sizeof(json), encoded, NULL)) err = ws_service_send_json(json);
     }
     atomic_flag_clear(&busy);
+    if (err == ESP_OK && !activation_first_opus_logged) {
+        activation_first_opus_logged = true;
+        ws_service_log_activation_phase("activation.first_opus_sent");
+    }
     return err;
 }
 esp_err_t ws_service_prepare_reminder(const char *device_id,

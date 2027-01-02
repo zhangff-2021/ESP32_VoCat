@@ -289,6 +289,7 @@ static void end_conversation(const char *reason)
 static void recover_session(const char *reason)
 {
     if (!session_requested || provisioning_service_is_active()) return;
+    ws_service_log_activation_phase("activation.fail");
     ESP_LOGW(TAG, "Session recovery: %s", reason);
     if (!resume_deadline_ms) resume_deadline_ms = now_ms() + 60000;
     conversation_active = false;
@@ -440,6 +441,7 @@ static void retry_voice_connection(int64_t now)
         end_conversation("transfer confirm preconnect unavailable");
         return;
     }
+    ws_service_activation_begin();
     if (ws_service_get_state() == WS_STATE_PRECONNECTED) {
         d3_preconnect_ready = false;
         d3_preconnect_deadline_ms = 0;
@@ -459,6 +461,7 @@ static void retry_voice_connection(int64_t now)
         }
         esp_err_t activate = ws_service_activate_preconnect();
         if (activate == ESP_OK) {
+            ws_service_log_activation_phase("activation.auth_sent");
             retry_at_ms = 0;
             awaiting_voice_auth = false;
             auth_deadline_ms = now_ms() + 20000;
@@ -531,6 +534,7 @@ static void start_audio_session(const char *reason)
     device_mqtt_service_on_conversation_state_changed();
     led_set_listening();
     ESP_LOGI(TAG, "Full-duplex session active; source=%s; continuous microphone and playback", reason);
+    ws_service_log_activation_phase("activation.audio_started");
     ESP_LOGI(TAG, "Idle timeout: %u s; input=platform speech_started/stopped, output=PCM level",
              SESSION_SILENCE_TIMEOUT_MS / 1000u);
 }
@@ -1010,6 +1014,7 @@ static void main_task(void *arg)
                 auth_deadline_ms = retry_at_ms = 0;
                 awaiting_voice_auth = false;
                 ESP_LOGI(TAG, "WebSocket authenticated; audio upload ready");
+                ws_service_log_activation_phase("activation.auth_ok");
                 d3_preconnect_ready = false;
                 d3_preconnect_deadline_ms = 0;
                 d3_retry_pending = false;
