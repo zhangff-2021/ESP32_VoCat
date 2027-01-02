@@ -289,7 +289,10 @@ static void end_conversation(const char *reason)
 static void recover_session(const char *reason)
 {
     if (!session_requested || provisioning_service_is_active()) return;
-    ws_service_log_activation_phase("activation.fail");
+    if (ws_service_activation_active()) {
+        ws_service_log_activation_phase("activation.fail");
+        ws_service_activation_end();
+    }
     ESP_LOGW(TAG, "Session recovery: %s", reason);
     if (!resume_deadline_ms) resume_deadline_ms = now_ms() + 60000;
     conversation_active = false;
@@ -988,6 +991,7 @@ static void main_task(void *arg)
                 if (session_requested) {
                     auth_deadline_ms = now_ms() + 10000;
                     if (ws_service_authenticate() != ESP_OK) recover_session("auth send failed");
+                    else ws_service_log_activation_phase("activation.auth_sent");
                 } else if (ws_service_preconnect() != ESP_OK) {
                     d3_preconnect_ready = false;
                     d3_preconnect_deadline_ms = 0;

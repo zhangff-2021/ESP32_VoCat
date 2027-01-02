@@ -76,6 +76,8 @@ uint32_t ws_service_generation(void);
 /** 会话激活分段观测：仅生命周期边界调用，不改变连接/会话行为。 */
 void ws_service_activation_begin(void);
 void ws_service_log_activation_phase(const char *phase);
+bool ws_service_activation_active(void);
+void ws_service_activation_end(void);
 
 typedef struct {
     bool speaking;       /* 已认证连接中的 speech_started，直到 speech_stopped。 */
