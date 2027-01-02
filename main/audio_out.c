@@ -5,6 +5,7 @@
 #include "opus_codec.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
+#include "esp_heap_caps.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_tdm.h"
 #include "esp_log.h"
@@ -35,7 +36,10 @@ static atomic_uint last_voice_ms;
 static atomic_bool stop_requested;
 static TaskHandle_t playback_task;
 static atomic_bool task_exit, task_exited;
-static int16_t pcm_ring[PCM_CAPACITY], decode_pcm[1920];
+#define DECODE_PCM_SAMPLES 1920u
+/* 播放环形队列与解码缓冲只由 CPU 访问，不需要 DMA 能力，放 PSRAM 以
+ * 给 TLS/AES 写路径留出内部 RAM。 */
+static int16_t *pcm_ring, *decode_pcm;
 static size_t pcm_read, pcm_write, pcm_count;
 static bool stream_open, stream_eof, stream_drained = true, output_started;
 /* output_lock 保护；与有效语音计时分开，静音/弱音包也保持播放画面。 */
@@ -64,8 +68,14 @@ esp_err_t audio_out_init(uint8_t i2c_addr)
 {
     if (speaker) return ESP_OK;
     i2c_master_bus_handle_t bus;
-    esp_err_t err=i2c_master_get_bus_handle(BSP_I2C_PORT,&bus);
-    if (err!=ESP_OK) return err;
+    esp_err_t err=ESP_OK;
+    if (!pcm_ring)
+        pcm_ring=heap_caps_calloc(PCM_CAPACITY,sizeof(int16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (!decode_pcm)
+        decode_pcm=heap_caps_calloc(DECODE_PCM_SAMPLES,sizeof(int16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if (!pcm_ring||!decode_pcm) { err=ESP_ERR_NO_MEM; goto fail; }
+    err=i2c_master_get_bus_handle(BSP_I2C_PORT,&bus);
+    if (err!=ESP_OK) goto fail;
     i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(BSP_I2S_PORT,I2S_ROLE_MASTER);
     channel.auto_clear=true;
     channel.dma_frame_num=PCM_BLOCK;
@@ -180,6 +190,8 @@ esp_err_t audio_out_deinit(void)
     if (tx) {i2s_channel_disable(tx);i2s_del_channel(tx);tx=NULL;}
     if (rx) {i2s_channel_disable(rx);i2s_del_channel(rx);rx=NULL;}
     if (output_lock) {vSemaphoreDelete(output_lock);output_lock=NULL;}
+    if (pcm_ring) {heap_caps_free(pcm_ring);pcm_ring=NULL;}
+    if (decode_pcm) {heap_caps_free(decode_pcm);decode_pcm=NULL;}
     playback_streaming = false;
     state=AUDIO_OUT_STATE_NONE; return ESP_OK;
 }
@@ -251,12 +263,11 @@ static esp_err_t output_pcm_block(void)
         fade_samples=80; /* 5 ms onset ramp */
     }
     size_t n=output_started && !atomic_load(&stop_requested) ? pcm_take_count(pcm_count) : 0;
-    uint32_t abs_sum=0, qualified=0;
+    uint32_t abs_sum=0;
     for(size_t i=0;i<n;++i) {
         mono[i]=pcm_ring[pcm_read]; pcm_read=(pcm_read+1)%PCM_CAPACITY;
         uint32_t magnitude=pcm_abs_sample(mono[i]); /* 在起播淡入与硬件音量之前判定活动。 */
         abs_sum+=magnitude;
-        if(magnitude >= PCM_VOICE_ABS_THRESHOLD) ++qualified;
         if(fade_samples) { mono[i]=pcm_scale(mono[i],80-fade_samples,80); --fade_samples; }
     }
     pcm_count-=n;
@@ -267,8 +278,7 @@ static esp_err_t output_pcm_block(void)
         output_started=false;
         prefill_started_us=esp_timer_get_time();
     }
-    bool voice=(qualified >= PCM_VOICE_MIN_QUALIFIED &&
-                pcm_voice_update(&voice_samples,abs_sum,n));
+    bool voice=pcm_voice_update(&voice_samples,abs_sum,n);
     esp_err_t err=write_block(mono);
     last_sample=mono[PCM_BLOCK-1];
     uint32_t now_ms=(uint32_t)(esp_timer_get_time()/1000);
@@ -439,9 +449,9 @@ bool audio_out_is_drained(void)
 }
 int audio_out_play_opus(const uint8_t *data,size_t len)
 {
-    if(!decoder||!data||!len) return -1;
+    if(!decoder||!decode_pcm||!data||!len) return -1;
     int64_t start=esp_timer_get_time();
-    int samples=opus_dec_decode(decoder,data,len,decode_pcm,sizeof(decode_pcm));
+    int samples=opus_dec_decode(decoder,data,len,decode_pcm,DECODE_PCM_SAMPLES*sizeof(int16_t));
     uint32_t elapsed=(uint32_t)(esp_timer_get_time()-start);
     xSemaphoreTake(output_lock,portMAX_DELAY);
     if(elapsed>decode_max_us) decode_max_us=elapsed;

@@ -13,7 +13,8 @@ static const char *TAG = "wake_model_sync";
 extern const unsigned char _binary_wake_model_bin_start[];
 extern const unsigned char _binary_wake_model_bin_end[];
 
-#define WAKE_MODEL_WRITE_CHUNK 4096
+/* 512 字节足够保持 flash 顺序读写吞吐，同时少占 3.5 KB 内部 RAM。 */
+#define WAKE_MODEL_WRITE_CHUNK 512
 
 esp_err_t wake_model_sync_from_app(void)
 {
